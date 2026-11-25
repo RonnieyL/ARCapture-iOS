@@ -1,0 +1,81 @@
+# ARCapture (iOS)
+
+A barebones iPhone capture app for compositing CG into real footage. It has three tabs:
+
+1. **Scan.** A guided LiDAR room scan. The live mesh is drawn over the camera; chips tick off floor, walls and ceiling; one hint line says what to do next.
+   - Saves a world-space mesh, posed keyframes (RGB + LiDAR depth) and an ARKit world map, so later sessions can align to the scan.
+2. **Light.** HDR light probes, as many as you want per folder.
+   - Aim the crosshair at the floor where the CG goes, pick its height (0.3 / 0.9 / 1.5 m), then tap **Set spot**.
+   - Stand on the spot and turn in place, aiming the ring at each dot (29 directions). At each dot it holds exposure, ISO and white balance fixed and shoots the brackets automatically (0/−3/−6 EV, optionally −9), then turns the dot green.
+   - Every image is saved with its pose and the exposure ARKit actually reported.
+3. **Record.** Takes as 4K HEVC (unstabilised) with, for every frame:
+   - camera pose and intrinsics;
+   - LiDAR depth plus confidence;
+   - a person mask, when the device supports it;
+   - audio, as a separate file.
+   - Exposure and white balance are locked by default. Tap **Align** to relocalize against the folder's scan, so takes, probes and the mesh share one coordinate frame.
+
+**Folders** (top-left pill) keep everything for one location or video together. Create, switch, delete, share or AirDrop items from there.
+
+## Build (Mac mini)
+
+```bash
+brew install xcodegen            # already installed at /opt/homebrew/bin
+git clone https://github.com/RonnieyL/ARCapture-iOS.git && cd ARCapture-iOS/ARCapture
+DEVELOPMENT_TEAM=<your team id> xcodegen   # or run plain `xcodegen` and pick the team in Xcode
+open ARCapture.xcodeproj
+```
+
+- In Xcode, open **Signing & Capabilities** and pick your team if it isn't set.
+- Plug in the iPhone (Developer Mode on) and press **Run**.
+- **Requirements:** iOS 17+ and a LiDAR iPhone (12 Pro or later Pro). Tested target: iPhone 15 Pro Max.
+
+## Getting files off the phone
+- **Folders sheet → share icon:** AirDrop a scan, probe or take folder to the Mac.
+- **Finder:** with the phone plugged in, open the phone in the sidebar → Files → ARCapture.
+- **Files app:** On My iPhone → ARCapture → Projects.
+
+## Data layout
+
+Everything is in ARKit's world frame:
+- metres, +Y up (gravity);
+- `pose_c2w` is a 4×4 camera-to-world matrix stored column-major (16 numbers);
+- the camera looks down −Z, with +X right and +Y up in the **sensor (landscape) orientation**;
+- `intrinsics` is a 3×3 column-major matrix in pixels of the stored image.
+
+To get Blender's Z-up world, rotate the ARKit world +90° about X. ARKit's camera axes already match Blender's camera convention.
+
+```
+Projects/<folder>/
+  scans/scan_001/
+    meta.json              world epoch, counts
+    mesh.obj               world-space mesh (all mesh anchors)
+    mesh_classes.u8        one byte per face: 0 none 1 wall 2 floor 3 ceiling 4 table 5 seat 6 window 7 door
+    worldmap.arexperience  ARKit world map (used by Align)
+    frames.jsonl           one line per keyframe: pose, intrinsics, exposure, image/depth file names
+    images/00000.jpg       full-res RGB keyframes (auto exposure)
+    depth/00000.u16        LiDAR depth, uint16 mm, row-major, depth_wh (usually 256×192); .conf.u8 = confidence 0..2
+  light/probe_001/
+    probe.json             floor point, probe centre, height, EV list, locked base exposure/ISO/WB, target directions
+    frames.jsonl           one line per image: target, ev, requested vs reported exposure, pose, intrinsics
+    images/t03_ev-6_0011.jpg
+  takes/take_001_<label>/
+    meta.json              frame count, dropped frames, audio offset, exposure lock, world epoch / aligned scan
+    video.mov              HEVC, sensor orientation (the track carries a 90° display rotation)
+    frames.jsonl           one line per ARFrame: index, video_frame, depth_index, mask_index, pose, intrinsics, exposure
+    depth.u16              concatenated depth frames (index × w × h × 2 bytes)
+    depth_conf.u8          concatenated confidence frames
+    person_mask.u8         concatenated person-segmentation masks (if supported)
+    audio.m4a              mic audio; starts audio_offset_s after the first video frame
+```
+
+**Same coordinate frame?** Every capture's `world` block has an `epoch`, which changes whenever tracking resets, and `aligned_scan`:
+- Captures that share an epoch, or name the same aligned scan, share coordinates.
+- Anything else needs an ICP pass against the scan mesh. Each take's depth is enough for that.
+
+`tools/read_capture.py` loads any of these folders with numpy.
+
+## Known limits / to verify on device
+- **4K plus depth:** the app falls back to the default video format if ARKit rejects 4K with LiDAR depth on this device (a toast says so).
+- **Exposure switching speed:** the probe brackets wait until ARKit reports the requested exposure (up to 1.2 s per step). Any image saved after a timeout is flagged `exposure_timeout: true`.
+- **Image format:** probe and keyframe images are 8-bit, ISP-processed JPEGs. Linearize them with the brackets themselves (same directions at known exposure ratios) before merging to HDR.

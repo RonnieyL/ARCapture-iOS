@@ -1,0 +1,7 @@
+.DS_Store
+ARCapture/ARCapture.xcodeproj/
+ARCapture/Info.plist
+DerivedData/
+*.xcuserstate
+xcuserdata/
+__pycache__/

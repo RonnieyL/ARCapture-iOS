@@ -1,0 +1,752 @@
+import Foundation
+import ARKit
+import RealityKit
+import AVFoundation
+import SwiftUI
+import simd
+
+/// JSON null for missing values.
+func opt(_ v: Any?) -> Any { v ?? NSNull() }
+
+enum Mode: Int, CaseIterable {
+    case scan, light, record
+    var title: String { ["Scan", "Light", "Record"][rawValue] }
+    var icon: String { ["cube.transparent", "sun.max", "record.circle"][rawValue] }
+}
+
+struct Dot: Identifiable {
+    let id: Int
+    let x: CGFloat
+    let y: CGFloat
+    let state: Int   // 0 to do, 1 done, 2 capturing now
+}
+
+/// Everything the overlays show, published from the frame queue at ~15 Hz.
+struct LiveState {
+    var tracking = "Starting"
+    var trackingOK = false
+    var formatText = ""
+    // scan
+    var scanning = false
+    var keyframes = 0
+    var floor: Float = 0
+    var walls: Float = 0
+    var ceiling: Float = 0
+    var total: Float = 0
+    var hint = "Tap start, then walk slowly around the room"
+    // light
+    var probeActive = false
+    var near = false
+    var distance: Float = 0
+    var heightDelta: Float = 0
+    var targetsDone = 0
+    var targetsTotal = 0
+    var capturing = false
+    var dots: [Dot] = []
+    var arrowAngle: Double? = nil
+    var lightHint = "Aim the crosshair at the spot where the CG goes"
+    // record
+    var recording = false
+    var recFrames = 0
+    var recDropped = 0
+    var recSeconds: Double = 0
+    var depthOK = false
+    // world alignment
+    var relocalizing = false
+    var aligned: String? = nil
+}
+
+final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
+    static let shared = ARManager()
+
+    let arView: ARView
+    @Published var live = LiveState()
+    @Published var toast: String? = nil
+    @Published private(set) var mode: Mode = .scan
+
+    // probe settings (main thread)
+    @Published var probeHeight: Float = 0.3
+    @Published var evs: [Double] = [0, -3, -6]
+    // record settings (main thread)
+    @Published var lockExposureForTakes = true
+    @Published var takeLabel = ""
+
+    private let frameQueue = DispatchQueue(label: "capture.frames", qos: .userInteractive)
+    private let statsQueue = DispatchQueue(label: "capture.stats", qos: .utility)
+    private let store = ProjectStore.shared
+    private let exposure = ExposureControl()
+
+    private var use4K = true
+    private var viewport = CGSize(width: 390, height: 844)
+    private var lastPublish: Double = 0
+    private var shadow = LiveState()          // frame-queue copy of `live`
+    /// Changes on every tracking reset, so captures can tell whether they share a coordinate frame.
+    private var epoch = UUID().uuidString
+    private var alignedScan: String? = nil
+    private var relocalizing = false
+
+    override init() {
+        arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
+        super.init()
+        arView.renderOptions = [.disableMotionBlur, .disableDepthOfField, .disableCameraGrain, .disableHDR, .disableGroundingShadows, .disablePersonOcclusion]
+        arView.session.delegate = self
+        arView.session.delegateQueue = frameQueue
+        UIApplication.shared.isIdleTimerDisabled = true
+        AVAudioApplication.requestRecordPermission { _ in }
+    }
+
+    // MARK: session configuration
+
+    private func makeConfig(_ m: Mode, map: ARWorldMap? = nil) -> ARWorldTrackingConfiguration {
+        let c = ARWorldTrackingConfiguration()
+        if use4K, let f = ARWorldTrackingConfiguration.recommendedVideoFormatFor4KResolution {
+            c.videoFormat = f
+        }
+        c.videoHDRAllowed = false
+        c.isAutoFocusEnabled = true
+        c.environmentTexturing = .none
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            c.frameSemantics.insert(.sceneDepth)
+        }
+        switch m {
+        case .scan:
+            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+                c.sceneReconstruction = .meshWithClassification
+            }
+        case .light:
+            c.planeDetection = [.horizontal]
+        case .record:
+            if ARWorldTrackingConfiguration.supportsFrameSemantics([.sceneDepth, .personSegmentationWithDepth]) {
+                c.frameSemantics.insert(.personSegmentationWithDepth)
+            }
+        }
+        c.initialWorldMap = map
+        return c
+    }
+
+    func start() {
+        arView.session.run(makeConfig(mode))
+        applyDebug()
+        offerRelocalization()
+    }
+
+    func setMode(_ m: Mode) {
+        guard m != mode else { return }
+        mode = m
+        arView.session.run(makeConfig(m))   // no reset: keeps the same world frame
+        applyDebug()
+    }
+
+    private func applyDebug() {
+        arView.debugOptions = mode == .scan && live.scanning ? [.showSceneUnderstanding] : []
+    }
+
+    func setViewport(_ s: CGSize) { frameQueue.async { self.viewport = s } }
+
+    /// If the folder has a scan with a world map and this session isn't aligned to it, say so.
+    func offerRelocalization() {
+        if let scan = store.latestScanWithMap(), alignedScan != scan.lastPathComponent {
+            showToast("Tap \u{201C}Align\u{201D} to snap to \(scan.lastPathComponent)")
+        }
+    }
+
+    var canAlign: Bool { store.latestScanWithMap() != nil }
+
+    func relocalize() {
+        guard let scan = store.latestScanWithMap(),
+              let data = try? Data(contentsOf: scan.appendingPathComponent("worldmap.arexperience")),
+              let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data) else {
+            showToast("No saved scan map in this folder")
+            return
+        }
+        let name = scan.lastPathComponent
+        frameQueue.async {
+            self.epoch = UUID().uuidString
+            self.alignedScan = nil
+            self.relocalizing = true
+            self.pendingAlign = name
+        }
+        arView.scene.anchors.removeAll()
+        arView.session.run(makeConfig(mode, map: map), options: [.resetTracking, .removeExistingAnchors])
+        showToast("Look around the scanned area to align")
+    }
+    private var pendingAlign: String? = nil
+
+    private func worldRef() -> [String: Any] {
+        ["epoch": epoch, "aligned_scan": opt(alignedScan), "convention": "ARKit world: metres, +Y up (gravity); pose_c2w column-major; camera looks down -Z, +Y up, sensor landscape"]
+    }
+
+    func showToast(_ s: String) {
+        DispatchQueue.main.async {
+            self.toast = s
+            let mine = s
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { if self.toast == mine { self.toast = nil } }
+        }
+    }
+
+    private func haptic() {
+        DispatchQueue.main.async { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+    }
+
+    // MARK: ARSessionDelegate (frame queue)
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        let cam = frame.camera
+        switch cam.trackingState {
+        case .normal:
+            shadow.tracking = "Tracking"
+            shadow.trackingOK = true
+            if relocalizing, let name = pendingAlign {
+                relocalizing = false
+                alignedScan = name
+                pendingAlign = nil
+                showToast("Aligned to \(name)")
+            }
+        case .notAvailable:
+            shadow.tracking = "No tracking"; shadow.trackingOK = false
+        case .limited(let r):
+            shadow.trackingOK = false
+            switch r {
+            case .excessiveMotion: shadow.tracking = "Slow down"
+            case .insufficientFeatures: shadow.tracking = "Need more detail or light"
+            case .initializing: shadow.tracking = "Initialising"
+            case .relocalizing: shadow.tracking = "Aligning to scan"
+            @unknown default: shadow.tracking = "Limited"
+            }
+        }
+        shadow.relocalizing = relocalizing
+        shadow.aligned = alignedScan
+        let res = cam.imageResolution
+        shadow.formatText = "\(Int(res.width))\u{00D7}\(Int(res.height))"
+        shadow.depthOK = frame.sceneDepth != nil
+
+        switch mode {
+        case .scan: scanFrame(frame)
+        case .light: lightFrame(frame)
+        case .record: recordFrame(frame)
+        }
+
+        if frame.timestamp - lastPublish > 1.0 / 15.0 {
+            lastPublish = frame.timestamp
+            let snap = shadow
+            DispatchQueue.main.async { self.live = snap }
+        }
+    }
+
+    func session(_ session: ARSession, didFailWithError error: Error) {
+        if use4K {
+            use4K = false
+            DispatchQueue.main.async {
+                self.arView.session.run(self.makeConfig(self.mode))
+                self.showToast("4K not available with depth here, using the default format")
+            }
+        } else {
+            showToast("AR error: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Scan
+
+    private var scanDir: URL?
+    private var scanFrames: AppendFile?
+    private var lastKF: (t: Double, pos: simd_float3, fwd: simd_float3)?
+    private var pendingJPEG = 0
+    private var lastStats: Double = 0
+    private var statsBusy = false
+
+    func toggleScan() {
+        if live.scanning { stopScan() } else { startScan() }
+    }
+
+    private func startScan() {
+        let dir = store.newItem(.scans)
+        try? FileManager.default.createDirectory(at: dir.appendingPathComponent("images"), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: dir.appendingPathComponent("depth"), withIntermediateDirectories: true)
+        frameQueue.async {
+            self.scanDir = dir
+            self.scanFrames = AppendFile(dir.appendingPathComponent("frames.jsonl"))
+            self.lastKF = nil
+            self.shadow.keyframes = 0
+            self.shadow.scanning = true
+            self.shadow.floor = 0; self.shadow.walls = 0; self.shadow.ceiling = 0; self.shadow.total = 0
+        }
+        live.scanning = true
+        arView.session.run(makeConfig(.scan))
+        applyDebug()
+    }
+
+    private func stopScan() {
+        live.scanning = false
+        applyDebug()
+        frameQueue.async {
+            self.shadow.scanning = false
+            guard let dir = self.scanDir else { return }
+            self.scanFrames?.close()
+            self.scanFrames = nil
+            self.scanDir = nil
+            let anchors = (self.arView.session.currentFrame?.anchors ?? []).compactMap { $0 as? ARMeshAnchor }
+            let keyframes = self.shadow.keyframes
+            let ref = self.worldRef()
+            let ep = self.epoch
+            self.showToast("Saving scan…")
+            FrameIO.ioQueue.async {
+                let counts = (try? MeshExporter.export(anchors, to: dir)) ?? (0, 0)
+                self.arView.session.getCurrentWorldMap { map, _ in
+                    var hasMap = false
+                    if let map = map, let data = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true) {
+                        try? data.write(to: dir.appendingPathComponent("worldmap.arexperience"))
+                        hasMap = true
+                    }
+                    FrameIO.writeJSON([
+                        "kind": "scan",
+                        "created": ISO8601DateFormatter().string(from: Date()),
+                        "keyframes": keyframes,
+                        "mesh_vertices": counts.0,
+                        "mesh_faces": counts.1,
+                        "has_worldmap": hasMap,
+                        "world": ref,
+                        "files": ["mesh.obj", "mesh_classes.u8", "frames.jsonl", "images/*.jpg", "depth/*.u16 (+ .conf.u8)", "worldmap.arexperience"],
+                    ], to: dir.appendingPathComponent("meta.json"))
+                    // A scan made in this session defines the frame everything after it lives in.
+                    self.frameQueue.async {
+                        if self.epoch == ep { self.alignedScan = dir.lastPathComponent }
+                    }
+                    DispatchQueue.main.async { self.store.revision += 1 }
+                    self.showToast("Saved \(dir.lastPathComponent) · \(counts.1) faces")
+                }
+            }
+        }
+    }
+
+    private func scanFrame(_ frame: ARFrame) {
+        guard shadow.scanning, let dir = scanDir else { return }
+        let t = frame.timestamp
+        let m = frame.camera.transform
+        let pos = simd_float3(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+        let fwd = -simd_float3(m.columns.2.x, m.columns.2.y, m.columns.2.z)
+
+        // Keyframes: every 0.15 m or 12 degrees (at most ~4 per second), and at least every 2 s.
+        var take = false
+        if let k = lastKF {
+            let dt = t - k.t
+            let moved = simd_distance(pos, k.pos)
+            let turned = acos(max(-1, min(1, simd_dot(fwd, k.fwd)))) * 180 / .pi
+            take = dt > 0.25 && (moved > 0.15 || turned > 12 || dt > 2.0)
+        } else {
+            take = true
+        }
+        if take && pendingJPEG < 3 && frame.camera.trackingState == .normal {
+            lastKF = (t, pos, fwd)
+            let idx = shadow.keyframes
+            shadow.keyframes += 1
+            var meta = FrameIO.cameraMeta(frame)
+            meta["index"] = idx
+            meta["image"] = String(format: "images/%05ld.jpg", idx)
+            if let d = frame.sceneDepth {
+                let (data, w, h) = FrameIO.depthMillimetres(d.depthMap)
+                try? data.write(to: dir.appendingPathComponent(String(format: "depth/%05ld.u16", idx)))
+                if let c = d.confidenceMap {
+                    let (cd, _, _) = FrameIO.bytes8(c)
+                    try? cd.write(to: dir.appendingPathComponent(String(format: "depth/%05ld.conf.u8", idx)))
+                }
+                meta["depth"] = String(format: "depth/%05ld.u16", idx)
+                meta["depth_wh"] = [w, h]
+            }
+            scanFrames?.appendLine(meta)
+            let pb = frame.capturedImage
+            pendingJPEG += 1
+            let url = dir.appendingPathComponent(String(format: "images/%05ld.jpg", idx))
+            FrameIO.ioQueue.async {
+                if let jpg = FrameIO.jpegData(pb) { try? jpg.write(to: url) }
+                self.frameQueue.async { self.pendingJPEG -= 1 }
+            }
+        }
+
+        // Coverage stats every 1.5 s, off the frame queue.
+        if t - lastStats > 1.5 && !statsBusy {
+            lastStats = t
+            statsBusy = true
+            let anchors = frame.anchors.compactMap { $0 as? ARMeshAnchor }
+            statsQueue.async {
+                let s = MeshExporter.stats(anchors)
+                self.frameQueue.async {
+                    self.statsBusy = false
+                    self.shadow.floor = s.area(2)
+                    self.shadow.walls = s.area(1) + s.area(6) + s.area(7)
+                    self.shadow.ceiling = s.area(3)
+                    self.shadow.total = s.total
+                    self.shadow.hint = self.scanHint()
+                }
+            }
+        }
+    }
+
+    private func scanHint() -> String {
+        if shadow.total < 3 { return "Walk slowly. Sweep walls, floor and furniture" }
+        if shadow.floor < 2 { return "Sweep the floor, especially where the CG will stand" }
+        if shadow.walls < 6 { return "Cover every wall, including behind you" }
+        if shadow.ceiling < 1.5 { return "Look up: get the ceiling and its lights" }
+        return "Looks complete. Fill any holes you can see, then stop"
+    }
+
+    // MARK: - Light probes
+
+    private struct Target { var dir: simd_float3; var done: Bool }
+    private struct Probe {
+        var dir: URL
+        var floor: simd_float3
+        var center: simd_float3
+        var height: Float
+        var evs: [Double]
+        var targets: [Target]
+        var frames: AppendFile
+        var captured = 0
+    }
+    private enum Bracket {
+        case idle
+        case waiting(target: Int, evIndex: Int, requested: Double, iso: Float, since: Double, matched: Int)
+    }
+    private var probe: Probe?
+    private var finishing = false
+    private var bracket: Bracket = .idle
+    private var lastFwd = simd_float3(0, 0, -1)
+
+    private static func targetDirections() -> [simd_float3] {
+        // Rings of elevation (deg) and how many shots around each: overlapping coverage for a ~60 deg lens.
+        let rings: [(Float, Int, Float)] = [(-50, 6, 0), (-15, 8, 22.5), (20, 8, 0), (55, 6, 30), (88, 1, 0)]
+        var out: [simd_float3] = []
+        for (el, n, offset) in rings {
+            for i in 0..<n {
+                let az = (Float(i) * 360 / Float(n) + offset) * .pi / 180
+                let e = el * .pi / 180
+                out.append(simd_float3(cos(e) * sin(az), sin(e), -cos(e) * cos(az)))
+            }
+        }
+        return out
+    }
+
+    /// Raycast the crosshair onto the floor and start a probe there.
+    func setProbeSpot() {
+        let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
+        let hits = arView.raycast(from: center, allowing: .estimatedPlane, alignment: .horizontal)
+        guard let hit = hits.first else {
+            showToast("Point the crosshair at the floor")
+            return
+        }
+        let p = hit.worldTransform.columns.3
+        let floor = simd_float3(p.x, p.y, p.z)
+        let h = probeHeight
+        let evList = evs
+        let dir = store.newItem(.light)
+        let marker = AnchorEntity(world: floor + simd_float3(0, h, 0))
+        marker.addChild(ModelEntity(mesh: .generateSphere(radius: 0.02), materials: [UnlitMaterial(color: .white)]))
+        let ring = AnchorEntity(world: floor)
+        ring.addChild(ModelEntity(mesh: .generatePlane(width: 0.5, depth: 0.5, cornerRadius: 0.25), materials: [UnlitMaterial(color: UIColor.white.withAlphaComponent(0.25))]))
+        arView.scene.addAnchor(marker)
+        arView.scene.addAnchor(ring)
+        try? FileManager.default.createDirectory(at: dir.appendingPathComponent("images"), withIntermediateDirectories: true)
+        frameQueue.async {
+            let targets = ARManager.targetDirections().map { Target(dir: $0, done: false) }
+            self.probe = Probe(dir: dir, floor: floor, center: floor + simd_float3(0, h, 0), height: h, evs: evList,
+                               targets: targets, frames: AppendFile(dir.appendingPathComponent("frames.jsonl")))
+            self.bracket = .idle
+            self.shadow.probeActive = true
+            self.shadow.targetsTotal = targets.count
+            self.shadow.targetsDone = 0
+            self.writeProbeMeta(final: false)
+        }
+    }
+
+    func finishProbe(cancel: Bool = false) {
+        frameQueue.async {
+            guard let p = self.probe else { return }
+            if cancel {
+                p.frames.close()
+                try? FileManager.default.removeItem(at: p.dir)
+            } else {
+                self.writeProbeMeta(final: true)
+                p.frames.close()
+            }
+            self.probe = nil
+            self.finishing = false
+            self.bracket = .idle
+            self.exposure.unlock()
+            self.shadow.probeActive = false
+            self.shadow.dots = []
+            self.shadow.arrowAngle = nil
+            self.shadow.capturing = false
+            DispatchQueue.main.async { self.store.revision += 1 }
+            self.showToast(cancel ? "Probe discarded" : "Saved \(p.dir.lastPathComponent) · \(p.captured) images")
+        }
+    }
+
+    private func writeProbeMeta(final: Bool) {
+        guard let p = probe else { return }
+        FrameIO.writeJSON([
+            "kind": "light_probe",
+            "created": ISO8601DateFormatter().string(from: Date()),
+            "complete": final && p.targets.allSatisfy { $0.done },
+            "floor_point": FrameIO.array(p.floor),
+            "probe_center": FrameIO.array(p.center),
+            "height": Double(p.height),
+            "evs": p.evs,
+            "targets": p.targets.map { ["dir": FrameIO.array($0.dir), "done": $0.done] as [String: Any] },
+            "images": p.captured,
+            "exposure": exposure.meta(),
+            "world": worldRef(),
+            "notes": "Each target is shot at every EV in `evs` relative to the locked base exposure (ISO and white balance fixed). frames.jsonl records the exposure ARKit actually reported per image.",
+        ], to: p.dir.appendingPathComponent("probe.json"))
+    }
+
+    private func lightFrame(_ frame: ARFrame) {
+        guard var p = probe else { return }
+        let cam = frame.camera
+        let m = cam.transform
+        let pos = simd_float3(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+        let fwd = simd_normalize(-simd_float3(m.columns.2.x, m.columns.2.y, m.columns.2.z))
+        let steadyDeg = acos(max(-1, min(1, simd_dot(fwd, lastFwd)))) * 180 / .pi
+        lastFwd = fwd
+
+        let horiz = simd_length(simd_float2(pos.x - p.center.x, pos.z - p.center.z))
+        let dy = pos.y - p.center.y
+        let near = horiz < 0.4 && abs(dy) < 0.35
+        shadow.near = near
+        shadow.distance = horiz
+        shadow.heightDelta = dy
+
+        func angle(_ d: simd_float3) -> Float { acos(max(-1, min(1, simd_dot(fwd, d)))) * 180 / .pi }
+
+        switch bracket {
+        case .idle:
+            if near && steadyDeg < 1.5 && pendingJPEG < 4 && cam.trackingState == .normal,
+               let i = p.targets.indices.first(where: { !p.targets[$0].done && angle(p.targets[$0].dir) < 6 }) {
+                if exposure.locked == nil { exposure.lockCurrent() }
+                if let r = exposure.setEV(p.evs[0]) {
+                    bracket = .waiting(target: i, evIndex: 0, requested: r.0, iso: r.1, since: frame.timestamp, matched: 0)
+                }
+            }
+        case .waiting(let ti, let ei, let req, let iso, let since, let matched):
+            let actual = cam.exposureDuration
+            let ok = abs(actual - req) / max(req, 1e-6) < 0.12
+            let timedOut = frame.timestamp - since > 1.2
+            if ok && matched < 1 {
+                bracket = .waiting(target: ti, evIndex: ei, requested: req, iso: iso, since: since, matched: matched + 1)
+            } else if (ok && matched >= 1) || timedOut {
+                saveProbeImage(&p, frame: frame, target: ti, ev: p.evs[ei], requested: req, iso: iso, timedOut: !ok)
+                if ei + 1 < p.evs.count, let r = exposure.setEV(p.evs[ei + 1]) {
+                    bracket = .waiting(target: ti, evIndex: ei + 1, requested: r.0, iso: r.1, since: frame.timestamp, matched: 0)
+                } else {
+                    exposure.setEV(0)
+                    p.targets[ti].done = true
+                    bracket = .idle
+                    haptic()
+                }
+            }
+        }
+
+        // Overlay: project target dots (2 m out from the probe centre) into the view.
+        let vp = viewport
+        let vm = cam.viewMatrix(for: .portrait)   // world -> portrait view space (x right, y up, -z forward)
+        var dots: [Dot] = []
+        var bestAngle: Float = 999
+        var arrow: Double? = nil
+        var anyTodoVisible = false
+        var capturingTarget = -1
+        if case .waiting(let ti, _, _, _, _, _) = bracket { capturingTarget = ti }
+        for (i, tg) in p.targets.enumerated() {
+            let world = p.center + tg.dir * 2.0
+            let pc = vm * simd_float4(world, 1)
+            let state = i == capturingTarget ? 2 : (tg.done ? 1 : 0)
+            if pc.z < 0 {
+                let pt = cam.projectPoint(world, orientation: .portrait, viewportSize: vp)
+                let onScreen = pt.x > 0 && pt.y > 0 && pt.x < vp.width && pt.y < vp.height
+                if onScreen {
+                    dots.append(Dot(id: i, x: pt.x, y: pt.y, state: state))
+                    if !tg.done { anyTodoVisible = true }
+                }
+            }
+            if !tg.done {
+                let a = angle(tg.dir)
+                if a < bestAngle {
+                    bestAngle = a
+                    // Clockwise angle from screen-up toward this target (for an arrow.up symbol).
+                    arrow = atan2(Double(pc.x), Double(pc.y))
+                }
+            }
+        }
+        shadow.dots = dots
+        shadow.arrowAngle = anyTodoVisible ? nil : arrow
+        shadow.capturing = capturingTarget >= 0
+        shadow.targetsDone = p.targets.filter { $0.done }.count
+        if !near {
+            shadow.lightHint = horiz >= 0.4 ? String(format: "Walk to the spot · %.1f m away", horiz)
+                : (dy > 0 ? String(format: "Lower the phone %.0f cm", dy * 100) : String(format: "Raise the phone %.0f cm", -dy * 100))
+        } else if capturingTarget >= 0 {
+            shadow.lightHint = "Hold still"
+        } else if shadow.targetsDone == p.targets.count {
+            shadow.lightHint = "All directions captured. Tap done"
+        } else {
+            shadow.lightHint = "Turn in place and aim the ring at each dot"
+        }
+        probe = p
+        if shadow.targetsDone == p.targets.count && !shadow.capturing && p.captured > 0 && !finishing {
+            finishing = true
+            finishProbe()
+        }
+    }
+
+    private func saveProbeImage(_ p: inout Probe, frame: ARFrame, target: Int, ev: Double, requested: Double, iso: Float, timedOut: Bool) {
+        let idx = p.captured
+        p.captured += 1
+        let name = String(format: "images/t%02ld_ev%+.0f_%04ld.jpg", target, ev, idx)
+        var meta = FrameIO.cameraMeta(frame)
+        meta["index"] = idx
+        meta["target"] = target
+        meta["ev"] = ev
+        meta["requested_duration"] = requested
+        meta["requested_iso"] = Double(iso)
+        meta["device_iso"] = Double(exposure.currentISO)
+        meta["exposure_timeout"] = timedOut
+        meta["image"] = name
+        p.frames.appendLine(meta)
+        let pb = frame.capturedImage
+        let url = p.dir.appendingPathComponent(name)
+        pendingJPEG += 1
+        FrameIO.ioQueue.async {
+            if let jpg = FrameIO.jpegData(pb, quality: 0.95) { try? jpg.write(to: url) }
+            self.frameQueue.async { self.pendingJPEG -= 1 }
+        }
+    }
+
+    // MARK: - Record takes
+
+    private var takeDir: URL?
+    private var writer: TakeWriter?
+    private var takeFrames: AppendFile?
+    private var takeDepth: AppendFile?
+    private var takeConf: AppendFile?
+    private var takeSeg: AppendFile?
+    private var takeCount = 0
+    private var takeStartT: Double = 0
+    private var audio: AVAudioRecorder?
+    private var audioStart: Double = 0
+    private var depthWH: [Int] = []
+    private var segWH: [Int] = []
+
+    func toggleRecord() {
+        if live.recording { stopRecord() } else { startRecord() }
+    }
+
+    private func startRecord() {
+        let dir = store.newItem(.takes, label: takeLabel)
+        if lockExposureForTakes { frameQueue.async { self.exposure.lockCurrent() } }
+        // Audio goes to its own file (synced by host-clock timestamps in meta.json).
+        do {
+            let s = AVAudioSession.sharedInstance()
+            try s.setCategory(.record, mode: .default)
+            try s.setActive(true)
+            let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1,
+                                           AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue]
+            let rec = try AVAudioRecorder(url: dir.appendingPathComponent("audio.m4a"), settings: settings)
+            rec.record()
+            audio = rec
+            audioStart = CACurrentMediaTime()
+        } catch {
+            audio = nil
+        }
+        live.recording = true
+        frameQueue.async {
+            self.takeDir = dir
+            self.writer = nil
+            self.takeFrames = AppendFile(dir.appendingPathComponent("frames.jsonl"))
+            self.takeDepth = AppendFile(dir.appendingPathComponent("depth.u16"))
+            self.takeConf = AppendFile(dir.appendingPathComponent("depth_conf.u8"))
+            self.takeSeg = AppendFile(dir.appendingPathComponent("person_mask.u8"))
+            self.takeCount = 0
+            self.depthWH = []
+            self.segWH = []
+            self.shadow.recording = true
+            self.shadow.recFrames = 0
+            self.shadow.recDropped = 0
+            self.shadow.recSeconds = 0
+        }
+    }
+
+    private func stopRecord() {
+        live.recording = false
+        let label = takeLabel
+        let lockFlag = lockExposureForTakes
+        audio?.stop()
+        let audioOK = audio != nil
+        audio = nil
+        let aStart = audioStart
+        frameQueue.async {
+            self.shadow.recording = false
+            guard let dir = self.takeDir else { return }
+            self.takeFrames?.close(); self.takeDepth?.close(); self.takeConf?.close(); self.takeSeg?.close()
+            let w = self.writer
+            let frames = self.takeCount
+            let first = w?.firstTime ?? 0
+            let dropped = w?.dropped ?? 0
+            let meta: [String: Any] = [
+                "kind": "take",
+                "created": ISO8601DateFormatter().string(from: Date()),
+                "label": label,
+                "frames": frames,
+                "dropped_video_frames": dropped,
+                "first_frame_t": first,
+                "audio": opt(audioOK ? "audio.m4a" : nil),
+                "audio_start_t": opt(audioOK ? aStart : nil),
+                "audio_offset_s": opt(audioOK ? aStart - first : nil),
+                "video": "video.mov (HEVC, sensor orientation; track has a 90 deg display rotation)",
+                "depth": ["file": "depth.u16", "wh": self.depthWH, "unit": "mm", "note": "one frame per frames.jsonl line with depth_index"] as [String: Any],
+                "depth_confidence": ["file": "depth_conf.u8", "wh": self.depthWH] as [String: Any],
+                "person_mask": ["file": "person_mask.u8", "wh": self.segWH] as [String: Any],
+                "exposure": self.exposure.meta(),
+                "world": self.worldRef(),
+            ]
+            if lockFlag { self.exposure.unlock() }
+            self.takeDir = nil
+            self.writer = nil
+            let finish = {
+                FrameIO.writeJSON(meta, to: dir.appendingPathComponent("meta.json"))
+                DispatchQueue.main.async { self.store.revision += 1 }
+                self.showToast("Saved \(dir.lastPathComponent) · \(frames) frames")
+            }
+            if let w = w { w.finish(finish) } else { finish() }
+        }
+    }
+
+    private func recordFrame(_ frame: ARFrame) {
+        guard shadow.recording, let dir = takeDir else { return }
+        let pb = frame.capturedImage
+        if writer == nil {
+            writer = try? TakeWriter(url: dir.appendingPathComponent("video.mov"),
+                                     width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))
+            takeStartT = frame.timestamp
+        }
+        guard let w = writer else { return }
+        let wrote = w.append(pb, time: frame.timestamp)
+        var meta = FrameIO.cameraMeta(frame)
+        if wrote { meta["video_frame"] = takeCount } else { meta["video_frame"] = NSNull() }
+        if let d = frame.sceneDepth {
+            let (data, dw, dh) = FrameIO.depthMillimetres(d.depthMap)
+            takeDepth?.append(data)
+            depthWH = [dw, dh]
+            if let c = d.confidenceMap { takeConf?.append(FrameIO.bytes8(c).0) }
+            meta["depth_index"] = takeCount
+        }
+        if let seg = frame.segmentationBuffer {
+            let (sd, sw, sh) = FrameIO.bytes8(seg)
+            takeSeg?.append(sd)
+            segWH = [sw, sh]
+            meta["mask_index"] = takeCount
+        }
+        meta["index"] = takeCount
+        takeFrames?.appendLine(meta)
+        takeCount += 1
+        shadow.recFrames = w.written
+        shadow.recDropped = w.dropped
+        shadow.recSeconds = frame.timestamp - takeStartT
+    }
+}
