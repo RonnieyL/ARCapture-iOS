@@ -520,7 +520,9 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
 
         let horiz = simd_length(simd_float2(pos.x - p.center.x, pos.z - p.center.z))
         let dy = pos.y - p.center.y
-        let near = horiz < 0.4 && abs(dy) < 0.25
+        // Loose on purpose: images are placed by their own poses (paint onto the scan / triangulate lights),
+        // so only direction coverage matters. Staying in the CG's general region keeps the same lights visible.
+        let near = horiz < 1.5
         shadow.near = near
         shadow.distance = horiz
         shadow.heightDelta = dy
@@ -555,7 +557,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             }
         }
 
-        // Overlay: project target dots (2 m out from the probe centre) into the view.
+        // Overlay: dots are directions around the phone (like a panorama app), so where you stand doesn't matter.
         let vp = viewport
         let vm = cam.viewMatrix(for: .portrait)   // world -> portrait view space (x right, y up, -z forward)
         var dots: [Dot] = []
@@ -565,7 +567,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         var capturingTarget = -1
         if case .waiting(let ti, _, _, _, _, _) = bracket { capturingTarget = ti }
         for (i, tg) in p.targets.enumerated() {
-            let world = p.center + tg.dir * 2.0
+            let world = pos + tg.dir * 2.0
             let pc = vm * simd_float4(world, 1)
             let state = i == capturingTarget ? 2 : (tg.done ? 1 : 0)
             if pc.z < 0 {
@@ -590,14 +592,13 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         shadow.capturing = capturingTarget >= 0
         shadow.targetsDone = p.targets.filter { $0.done }.count
         if !near {
-            shadow.lightHint = horiz >= 0.4 ? String(format: "Walk to the spot · %.1f m away", horiz)
-                : (dy > 0 ? String(format: "Lower the phone %.0f cm", dy * 100) : String(format: "Raise the phone %.0f cm", -dy * 100))
+            shadow.lightHint = String(format: "Come back toward the CG spot · %.1f m away", horiz)
         } else if capturingTarget >= 0 {
             shadow.lightHint = "Hold still"
         } else if shadow.targetsDone == p.targets.count {
             shadow.lightHint = "All directions captured. Tap done"
         } else {
-            shadow.lightHint = "Turn in place and aim the ring at each dot"
+            shadow.lightHint = "Aim the ring at each dot. Moving around a little is fine (it helps locate lamps)"
         }
         probe = p
         if shadow.targetsDone == p.targets.count && !shadow.capturing && p.captured > 0 && !finishing {

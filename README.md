@@ -6,7 +6,7 @@ A barebones iPhone capture app for compositing CG into real footage. It has thre
    - Saves a world-space mesh, posed keyframes (RGB + LiDAR depth) and an ARKit world map, so later sessions can align to the scan.
 2. **Light.** HDR light probes, as many as you want per folder.
    - Stand where the CG goes, hold the phone where its body will be, and tap **Start probe here**. ARKit measures the height above the floor (a straight-down raycast), so there's no preset.
-   - Stand on the spot and turn in place, aiming the ring at each dot (29 directions). At each dot it holds exposure, ISO and white balance fixed and shoots the brackets automatically (0/−3/−6 EV, optionally −9), then turns the dot green.
+   - Aim the ring at each dot (29 directions around the phone, like a panorama app). You can move around within about 1.5 m: images are placed by their own poses, and a little movement helps triangulate lamps. At each dot it holds exposure, ISO and white balance fixed and shoots the brackets automatically (0/−3/−6 EV, optionally −9), then turns the dot green.
    - Every image is saved with its pose and the exposure ARKit actually reported.
 3. **Record.** Takes as 4K HEVC (unstabilised) with, for every frame:
    - camera pose and intrinsics;

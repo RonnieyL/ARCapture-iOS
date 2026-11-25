@@ -216,7 +216,7 @@ struct LightPanel: View {
                 HStack(spacing: 6) {
                     Chip(text: "\(l.targetsDone) / \(l.targetsTotal)")
                     Chip(text: ar.evs.map { $0 == 0 ? "0" : String(format: "%.0f", $0) }.joined(separator: " · ") + " EV")
-                    Chip(text: l.near ? "On spot" : "Off spot", ok: l.near)
+                    Chip(text: l.near ? "In region" : "Too far", ok: l.near)
                 }
                 Hint(text: l.lightHint)
                 HStack(spacing: 12) {
