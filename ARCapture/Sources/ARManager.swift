@@ -453,7 +453,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             self.shadow.probeActive = true
             self.shadow.targetsTotal = targets.count
             self.shadow.targetsDone = 0
-            self.writeProbeMeta(final: false)
+            self.writeProbeMeta(isFinal: false)
         }
     }
 
@@ -464,7 +464,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
                 p.frames.close()
                 try? FileManager.default.removeItem(at: p.dir)
             } else {
-                self.writeProbeMeta(final: true)
+                self.writeProbeMeta(isFinal: true)
                 p.frames.close()
             }
             self.probe = nil
@@ -480,12 +480,12 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
-    private func writeProbeMeta(final: Bool) {
+    private func writeProbeMeta(isFinal: Bool) {
         guard let p = probe else { return }
         FrameIO.writeJSON([
             "kind": "light_probe",
             "created": ISO8601DateFormatter().string(from: Date()),
-            "complete": final && p.targets.allSatisfy { $0.done },
+            "complete": isFinal && p.targets.allSatisfy { $0.done },
             "floor_point": FrameIO.array(p.floor),
             "probe_center": FrameIO.array(p.center),
             "height": Double(p.height),
