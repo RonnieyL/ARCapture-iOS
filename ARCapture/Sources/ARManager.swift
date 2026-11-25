@@ -65,7 +65,6 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var mode: Mode = .scan
 
     // probe settings (main thread)
-    @Published var probeHeight: Float = 0.3
     @Published var evs: [Double] = [0, -3, -6]
     // record settings (main thread)
     @Published var lockExposureForTakes = true
@@ -401,6 +400,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         var targets: [Target]
         var frames: AppendFile
         var captured = 0
+        var floorFound = true
     }
     private enum Bracket {
         case idle
@@ -425,20 +425,27 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         return out
     }
 
-    /// Raycast the crosshair onto the floor and start a probe there.
-    func setProbeSpot() {
-        let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
-        let hits = arView.raycast(from: center, allowing: .estimatedPlane, alignment: .horizontal)
-        guard let hit = hits.first else {
-            showToast("Point the crosshair at the floor")
+    /// Start a probe exactly where the phone is now. Its height above the floor is measured by ARKit
+    /// (a straight-down raycast onto the floor), not picked from a preset.
+    func startProbeHere() {
+        guard let frame = arView.session.currentFrame, frame.camera.trackingState == .normal else {
+            showToast("Wait for tracking, then try again")
             return
         }
-        let p = hit.worldTransform.columns.3
-        let floor = simd_float3(p.x, p.y, p.z)
-        let h = probeHeight
+        let t = frame.camera.transform.columns.3
+        let center = simd_float3(t.x, t.y, t.z)
+        var floor = simd_float3(center.x, center.y - 1.0, center.z)
+        var floorFound = false
+        let query = ARRaycastQuery(origin: center, direction: simd_float3(0, -1, 0), allowing: .estimatedPlane, alignment: .horizontal)
+        if let hit = arView.session.raycast(query).first {
+            let p = hit.worldTransform.columns.3
+            floor = simd_float3(p.x, p.y, p.z)
+            floorFound = true
+        }
+        let h = center.y - floor.y
         let evList = evs
         let dir = store.newItem(.light)
-        let marker = AnchorEntity(world: floor + simd_float3(0, h, 0))
+        let marker = AnchorEntity(world: center)
         marker.addChild(ModelEntity(mesh: .generateSphere(radius: 0.02), materials: [UnlitMaterial(color: .white)]))
         let ring = AnchorEntity(world: floor)
         ring.addChild(ModelEntity(mesh: .generatePlane(width: 0.5, depth: 0.5, cornerRadius: 0.25), materials: [UnlitMaterial(color: UIColor.white.withAlphaComponent(0.25))]))
@@ -447,14 +454,17 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("images"), withIntermediateDirectories: true)
         frameQueue.async {
             let targets = ARManager.targetDirections().map { Target(dir: $0, done: false) }
-            self.probe = Probe(dir: dir, floor: floor, center: floor + simd_float3(0, h, 0), height: h, evs: evList,
-                               targets: targets, frames: AppendFile(dir.appendingPathComponent("frames.jsonl")))
+            var pr = Probe(dir: dir, floor: floor, center: center, height: h, evs: evList,
+                           targets: targets, frames: AppendFile(dir.appendingPathComponent("frames.jsonl")))
+            pr.floorFound = floorFound
+            self.probe = pr
             self.bracket = .idle
             self.shadow.probeActive = true
             self.shadow.targetsTotal = targets.count
             self.shadow.targetsDone = 0
             self.writeProbeMeta(isFinal: false)
         }
+        showToast(floorFound ? String(format: "Probe %.2f m above the floor", h) : "Probe started (floor not found, height unknown)")
     }
 
     func finishProbe(cancel: Bool = false) {
@@ -488,7 +498,8 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             "complete": isFinal && p.targets.allSatisfy { $0.done },
             "floor_point": FrameIO.array(p.floor),
             "probe_center": FrameIO.array(p.center),
-            "height": Double(p.height),
+            "height_above_floor": Double(p.height),
+            "floor_found": p.floorFound,
             "evs": p.evs,
             "targets": p.targets.map { ["dir": FrameIO.array($0.dir), "done": $0.done] as [String: Any] },
             "images": p.captured,
@@ -509,7 +520,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
 
         let horiz = simd_length(simd_float2(pos.x - p.center.x, pos.z - p.center.z))
         let dy = pos.y - p.center.y
-        let near = horiz < 0.4 && abs(dy) < 0.35
+        let near = horiz < 0.4 && abs(dy) < 0.25
         shadow.near = near
         shadow.distance = horiz
         shadow.heightDelta = dy

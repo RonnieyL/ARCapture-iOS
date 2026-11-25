@@ -5,7 +5,7 @@ A barebones iPhone capture app for compositing CG into real footage. It has thre
 1. **Scan.** A guided LiDAR room scan. The live mesh is drawn over the camera; chips tick off floor, walls and ceiling; one hint line says what to do next.
    - Saves a world-space mesh, posed keyframes (RGB + LiDAR depth) and an ARKit world map, so later sessions can align to the scan.
 2. **Light.** HDR light probes, as many as you want per folder.
-   - Aim the crosshair at the floor where the CG goes, pick its height (0.3 / 0.9 / 1.5 m), then tap **Set spot**.
+   - Stand where the CG goes, hold the phone where its body will be, and tap **Start probe here**. ARKit measures the height above the floor (a straight-down raycast), so there's no preset.
    - Stand on the spot and turn in place, aiming the ring at each dot (29 directions). At each dot it holds exposure, ISO and white balance fixed and shoots the brackets automatically (0/−3/−6 EV, optionally −9), then turns the dot green.
    - Every image is saved with its pose and the exposure ARKit actually reported.
 3. **Record.** Takes as 4K HEVC (unstabilised) with, for every frame:
@@ -56,7 +56,7 @@ Projects/<folder>/
     images/00000.jpg       full-res RGB keyframes (auto exposure)
     depth/00000.u16        LiDAR depth, uint16 mm, row-major, depth_wh (usually 256×192); .conf.u8 = confidence 0..2
   light/probe_001/
-    probe.json             floor point, probe centre, height, EV list, locked base exposure/ISO/WB, target directions
+    probe.json             floor point, probe centre, height_above_floor (+ floor_found), EV list, locked base exposure/ISO/WB, target directions
     frames.jsonl           one line per image: target, ev, requested vs reported exposure, pose, intrinsics
     images/t03_ev-6_0011.jpg
   takes/take_001_<label>/

@@ -209,7 +209,6 @@ struct ScanPanel: View {
 
 struct LightPanel: View {
     @ObservedObject var ar = ARManager.shared
-    private let heights: [(String, Float)] = [("Floor 0.3 m", 0.3), ("Table 0.9 m", 0.9), ("Eye 1.5 m", 1.5)]
     var body: some View {
         let l = ar.live
         VStack(spacing: 12) {
@@ -227,17 +226,13 @@ struct LightPanel: View {
                         .buttonStyle(PillButton(fill: .white, text: .black))
                 }
             } else {
-                Picker("Height", selection: $ar.probeHeight) {
-                    ForEach(0..<heights.count, id: \.self) { i in Text(heights[i].0).tag(heights[i].1) }
-                }
-                .pickerStyle(.segmented)
                 Picker("Brackets", selection: $ar.evs) {
                     Text("0 / −3 / −6 EV").tag([0.0, -3.0, -6.0])
                     Text("0 / −3 / −6 / −9 EV").tag([0.0, -3.0, -6.0, -9.0])
                 }
                 .pickerStyle(.segmented)
-                Hint(text: "Aim the crosshair at the floor where the CG goes. You can capture as many probes as you like in this folder.")
-                Button("Set spot") { ar.setProbeSpot() }
+                Hint(text: "Stand where the CG goes and hold the phone where its body will be (a dog \u{2248} knee height, a person \u{2248} chest). Height is measured automatically. Capture as many probes as you like.")
+                Button("Start probe here") { ar.startProbeHere() }
                     .buttonStyle(PillButton(fill: .white, text: .black))
             }
         }
@@ -261,9 +256,6 @@ struct LightOverlay: View {
                 if live.probeActive {
                     Circle().stroke(live.capturing ? Color.yellow : Color.white, lineWidth: 2)
                         .frame(width: 44, height: 44)
-                        .position(x: g.size.width / 2, y: g.size.height / 2)
-                } else {
-                    Image(systemName: "plus").font(.system(size: 28, weight: .light))
                         .position(x: g.size.width / 2, y: g.size.height / 2)
                 }
                 if let a = live.arrowAngle {
