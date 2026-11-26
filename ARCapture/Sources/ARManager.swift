@@ -246,6 +246,18 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
+    /// Switching to another app (e.g. the Camera app) interrupts the session. Asking ARKit to relocalize
+    /// afterwards snaps it back into the same coordinate frame, so the alignment to the scan survives.
+    func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool { true }
+
+    func sessionWasInterrupted(_ session: ARSession) {
+        showToast("Paused. When you come back, look around until it says Tracking (or tap Align)")
+    }
+
+    func sessionInterruptionEnded(_ session: ARSession) {
+        showToast("Re-aligning: look around the scanned area")
+    }
+
     // MARK: - Scan
 
     private var scanDir: URL?

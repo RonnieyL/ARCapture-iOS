@@ -113,7 +113,7 @@ struct TopBar: View {
             }
             .disabled(busy)
             Spacer()
-            if (tab == .light || tab == .record) && ar.canAlign && ar.live.aligned == nil && !busy {
+            if (tab == .light || tab == .record) && ar.canAlign && (ar.live.aligned == nil || !ar.live.trackingOK) && !busy {
                 Button { ar.relocalize() } label: {
                     Label(ar.live.relocalizing ? "Aligning" : "Align", systemImage: "scope")
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
