@@ -3,7 +3,7 @@ import RealityKit
 
 @main
 struct ARCaptureApp: App {
-    var body: some Scene {
+    var body: some SwiftUI.Scene {
         WindowGroup {
             RootView()
                 .preferredColorScheme(.dark)
@@ -19,11 +19,24 @@ struct ARViewContainer: UIViewRepresentable {
     func updateUIView(_ uiView: ARView, context: Context) {}
 }
 
+/// Bottom-bar tabs. UI only: scan/light/record map to an AR `Mode`; Files has none, so the AR session keeps its last mode.
+enum AppTab: CaseIterable, Hashable {
+    case scan, light, record, files
+    var mode: Mode? {
+        switch self {
+        case .scan: return .scan
+        case .light: return .light
+        case .record: return .record
+        case .files: return nil
+        }
+    }
+    var title: String { mode?.title ?? "Files" }
+    var icon: String { mode?.icon ?? "folder" }
+}
+
 struct RootView: View {
     @ObservedObject var ar = ARManager.shared
-    @ObservedObject var store = ProjectStore.shared
-    @State private var tab: Mode = .scan
-    @State private var showFolders = false
+    @State private var tab: AppTab = .scan
 
     private var busy: Bool { ar.live.scanning || ar.live.probeActive || ar.live.recording }
 
@@ -37,34 +50,44 @@ struct RootView: View {
             .ignoresSafeArea()
 
             if tab == .light { LightOverlay(live: ar.live).ignoresSafeArea() }
+            if tab == .files { Color.black.ignoresSafeArea() }
 
             VStack(spacing: 12) {
-                TopBar(showFolders: $showFolders, tab: tab, busy: busy)
-                if let t = ar.toast {
-                    Text(t)
-                        .font(.system(size: 13, weight: .medium, design: .rounded))
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .transition(.opacity)
-                }
-                Spacer()
-                Group {
-                    switch tab {
-                    case .scan: ScanPanel()
-                    case .light: LightPanel()
-                    case .record: RecordPanel()
+                if tab == .files {
+                    FilesView()
+                } else {
+                    VStack(spacing: 12) {
+                        TopBar(tab: $tab, busy: busy)
+                        if let t = ar.toast {
+                            Text(t)
+                                .font(.system(size: 13, weight: .medium, design: .rounded))
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .transition(.opacity)
+                        }
+                        Spacer()
+                        Group {
+                            switch tab {
+                            case .scan: ScanPanel()
+                            case .light: LightPanel()
+                            case .record: RecordPanel()
+                            case .files: EmptyView()
+                            }
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
                 }
                 TabBar(tab: $tab, disabled: busy)
+                    .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
             .padding(.bottom, 6)
             .animation(.easeOut(duration: 0.2), value: ar.toast)
         }
         .onAppear { ar.start() }
-        .onChange(of: tab) { _, m in ar.setMode(m) }
-        .sheet(isPresented: $showFolders) { FoldersSheet() }
+        .onChange(of: tab) { _, t in
+            if let m = t.mode { ar.setMode(m) }
+        }
     }
 }
 
@@ -73,17 +96,16 @@ struct RootView: View {
 struct TopBar: View {
     @ObservedObject var ar = ARManager.shared
     @ObservedObject var store = ProjectStore.shared
-    @Binding var showFolders: Bool
-    let tab: Mode
+    @Binding var tab: AppTab
     let busy: Bool
 
     var body: some View {
         HStack(spacing: 8) {
-            Button { showFolders = true } label: {
+            Button { tab = .files } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "folder.fill").font(.system(size: 12))
-                    Text(store.active).lineLimit(1)
-                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)).opacity(0.6)
+                    Text(store.activeTitle).lineLimit(1)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold)).opacity(0.6)
                 }
                 .font(.system(size: 14, weight: .semibold, design: .rounded))
                 .padding(.horizontal, 12).padding(.vertical, 8)
@@ -91,7 +113,7 @@ struct TopBar: View {
             }
             .disabled(busy)
             Spacer()
-            if tab != .scan && ar.canAlign && ar.live.aligned == nil && !busy {
+            if (tab == .light || tab == .record) && ar.canAlign && ar.live.aligned == nil && !busy {
                 Button { ar.relocalize() } label: {
                     Label(ar.live.relocalizing ? "Aligning" : "Align", systemImage: "scope")
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
@@ -112,12 +134,12 @@ struct TopBar: View {
 }
 
 struct TabBar: View {
-    @Binding var tab: Mode
+    @Binding var tab: AppTab
     let disabled: Bool
 
     var body: some View {
         HStack(spacing: 4) {
-            ForEach(Mode.allCases, id: \.self) { m in
+            ForEach(AppTab.allCases, id: \.self) { m in
                 Button { tab = m } label: {
                     VStack(spacing: 3) {
                         Image(systemName: m.icon).font(.system(size: 17, weight: .medium))
@@ -321,80 +343,5 @@ struct RecordPanel: View {
             ShutterButton(active: l.recording, color: .red) { ar.toggleRecord() }
         }
         .foregroundStyle(.white)
-    }
-}
-
-// MARK: - Folders
-
-struct FoldersSheet: View {
-    @ObservedObject var store = ProjectStore.shared
-    @Environment(\.dismiss) private var dismiss
-    @State private var showNew = false
-    @State private var newName = ""
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("Folders") {
-                    ForEach(store.projects, id: \.self) { name in
-                        Button {
-                            store.select(name)
-                        } label: {
-                            HStack {
-                                Image(systemName: name == store.active ? "folder.fill" : "folder")
-                                Text(name)
-                                Spacer()
-                                Text("\(store.count(.scans, in: name)) scan · \(store.count(.light, in: name)) light · \(store.count(.takes, in: name)) takes")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                if name == store.active { Image(systemName: "checkmark").foregroundStyle(.tint) }
-                            }
-                        }
-                        .foregroundStyle(.primary)
-                    }
-                    .onDelete { idx in
-                        let names = idx.map { store.projects[$0] }
-                        for n in names { store.delete(n) }
-                    }
-                }
-                ForEach(ProjectStore.Kind.allCases, id: \.self) { kind in
-                    let items = store.items(kind)
-                    Section("\(kind.title) in \(store.active)") {
-                        if items.isEmpty {
-                            Text("None yet").foregroundStyle(.secondary)
-                        }
-                        ForEach(items, id: \.self) { url in
-                            HStack {
-                                Text(url.lastPathComponent).font(.system(.body, design: .monospaced))
-                                Spacer()
-                                Text(store.sizeString(url)).font(.caption).foregroundStyle(.secondary)
-                                ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
-                                    .buttonStyle(.borderless)
-                            }
-                        }
-                        .onDelete { idx in
-                            for i in idx { store.deleteItem(items[i]) }
-                        }
-                    }
-                }
-                Section {
-                    Text("Files are also in the Files app (On My iPhone › ARCapture) and in Finder when the phone is plugged into a Mac.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-            .id(store.revision)
-            .navigationTitle("Folders")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button("Close") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showNew = true } label: { Image(systemName: "folder.badge.plus") }
-                }
-            }
-            .alert("New folder", isPresented: $showNew) {
-                TextField("e.g. kitchen", text: $newName)
-                Button("Create") { store.create(newName); newName = "" }
-                Button("Cancel", role: .cancel) { newName = "" }
-            }
-        }
     }
 }

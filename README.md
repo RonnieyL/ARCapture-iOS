@@ -15,7 +15,7 @@ A barebones iPhone capture app for compositing CG into real footage. It has thre
    - audio, as a separate file.
    - Exposure and white balance are locked by default. Tap **Align** to relocalize against the folder's scan, so takes, probes and the mesh share one coordinate frame.
 
-**Folders** (top-left pill) keep everything for one location or video together. Create, switch, delete, share or AirDrop items from there.
+**Files** (fourth tab, or tap the folder pill top-left) keep everything for one location or video together. Folders can nest (e.g. `kitchen/day2`); open one and tap **Capture here** to send new scans, probes and takes into it. Swipe or long-press to rename, delete (folders ask first) or share/AirDrop.
 
 ## Build (Mac mini)
 
@@ -31,11 +31,13 @@ open ARCapture.xcodeproj
 - **Requirements:** iOS 17+ and a LiDAR iPhone (12 Pro or later Pro). Tested target: iPhone 15 Pro Max.
 
 ## Getting files off the phone
-- **Folders sheet → share icon:** AirDrop a scan, probe or take folder to the Mac.
+- **Files tab → share icon:** AirDrop a scan, probe or take folder (or a whole folder) to the Mac.
 - **Finder:** with the phone plugged in, open the phone in the sidebar → Files → ARCapture.
 - **Files app:** On My iPhone → ARCapture → Projects.
 
 ## Data layout
+
+`Projects/` is the Files tab's root; any folder below it can hold sub-folders plus its own `scans/`, `light/` and `takes/`.
 
 Everything is in ARKit's world frame:
 - metres, +Y up (gravity);
@@ -78,4 +80,5 @@ Projects/<folder>/
 ## Known limits / to verify on device
 - **4K plus depth:** the app falls back to the default video format if ARKit rejects 4K with LiDAR depth on this device (a toast says so).
 - **Exposure switching speed:** the probe brackets wait until ARKit reports the requested exposure (up to 1.2 s per step). Any image saved after a timeout is flagged `exposure_timeout: true`.
-- **Image format:** probe and keyframe images are 8-bit, ISP-processed JPEGs. Linearize them with the brackets themselves (same directions at known exposure ratios) before merging to HDR.
+- **Image format:** probe and keyframe images are 8-bit, ISP-processed JPEGs. While exposure is locked (probes and takes) the app switches the camera to a single global tone curve, so brackets scale with exposure; earlier captures were locally tone-mapped (−6 EV came out only ~2–12× darker, not 64×).
+- **HDRI:** `python tools/probe_hdri.py <probe folder>` merges the brackets into an equirectangular `probe.hdr`. It measures the real ratio between brackets and prints it next to the nominal one, falling back to ARKit's `exposure_offset` for old, locally tone-mapped probes.

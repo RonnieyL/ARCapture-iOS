@@ -132,6 +132,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     func setMode(_ m: Mode) {
         guard m != mode else { return }
         mode = m
+        if m != .light { clearProbeVisuals() }   // the probe marker and floor disc belong to the Light tab only
         arView.session.run(makeConfig(m))   // no reset: keeps the same world frame
         applyDebug()
     }
@@ -166,6 +167,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             self.pendingAlign = name
         }
         arView.scene.anchors.removeAll()
+        probeVisuals = []
         arView.session.run(makeConfig(mode, map: map), options: [.resetTracking, .removeExistingAnchors])
         showToast("Look around the scanned area to align")
     }
@@ -265,12 +267,18 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             self.scanDir = dir
             self.scanFrames = AppendFile(dir.appendingPathComponent("frames.jsonl"))
             self.lastKF = nil
+            self.lastStats = -1   // armed by this scan's first frame (see scanFrame)
             self.shadow.keyframes = 0
             self.shadow.scanning = true
             self.shadow.floor = 0; self.shadow.walls = 0; self.shadow.ceiling = 0; self.shadow.total = 0
+            self.shadow.hint = self.scanHint()
         }
         live.scanning = true
-        arView.session.run(makeConfig(.scan))
+        // Every scan starts from an empty mesh: drop the reconstruction and every ARKit anchor from earlier scans
+        // and modes, and any leftover RealityKit visuals. No .resetTracking, so the world frame (and `epoch`) stay.
+        arView.scene.anchors.removeAll()
+        probeVisuals = []
+        arView.session.run(makeConfig(.scan), options: [.resetSceneReconstruction, .removeExistingAnchors])
         applyDebug()
     }
 
@@ -361,7 +369,9 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             }
         }
 
-        // Coverage stats every 1.5 s, off the frame queue.
+        // Coverage stats every 1.5 s, off the frame queue. The first run waits 1.5 s from the scan's first frame,
+        // so a frame delivered from just before the mesh reset can't report the old mesh.
+        if lastStats < 0 { lastStats = t }
         if t - lastStats > 1.5 && !statsBusy {
             lastStats = t
             statsBusy = true
@@ -370,6 +380,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
                 let s = MeshExporter.stats(anchors)
                 self.frameQueue.async {
                     self.statsBusy = false
+                    guard self.scanDir == dir else { return }   // its scan ended (or a new one started) meanwhile
                     self.shadow.floor = s.area(2)
                     self.shadow.walls = s.area(1) + s.area(6) + s.area(7)
                     self.shadow.ceiling = s.area(3)
@@ -410,6 +421,16 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     private var finishing = false
     private var bracket: Bracket = .idle
     private var lastFwd = simd_float3(0, 0, -1)
+    /// Last arrow shown (frame queue): kept while its target is too close to dead ahead / dead behind to give a direction.
+    private var arrowHold: (target: Int, radians: Double)? = nil
+    /// The current probe's marker and floor disc in `arView.scene` (main thread).
+    private var probeVisuals: [AnchorEntity] = []
+
+    /// Main thread only.
+    private func clearProbeVisuals() {
+        for a in probeVisuals { arView.scene.removeAnchor(a) }
+        probeVisuals = []
+    }
 
     private static func targetDirections() -> [simd_float3] {
         // Rings of elevation (deg) and how many shots around each: overlapping coverage for a ~60 deg lens.
@@ -449,8 +470,10 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         marker.addChild(ModelEntity(mesh: .generateSphere(radius: 0.02), materials: [UnlitMaterial(color: .white)]))
         let ring = AnchorEntity(world: floor)
         ring.addChild(ModelEntity(mesh: .generatePlane(width: 0.5, depth: 0.5, cornerRadius: 0.25), materials: [UnlitMaterial(color: UIColor.white.withAlphaComponent(0.25))]))
+        clearProbeVisuals()
         arView.scene.addAnchor(marker)
         arView.scene.addAnchor(ring)
+        probeVisuals = [marker, ring]
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("images"), withIntermediateDirectories: true)
         frameQueue.async {
             let targets = ARManager.targetDirections().map { Target(dir: $0, done: false) }
@@ -459,6 +482,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             pr.floorFound = floorFound
             self.probe = pr
             self.bracket = .idle
+            self.arrowHold = nil
             self.shadow.probeActive = true
             self.shadow.targetsTotal = targets.count
             self.shadow.targetsDone = 0
@@ -484,8 +508,12 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             self.shadow.probeActive = false
             self.shadow.dots = []
             self.shadow.arrowAngle = nil
+            self.arrowHold = nil
             self.shadow.capturing = false
-            DispatchQueue.main.async { self.store.revision += 1 }
+            DispatchQueue.main.async {
+                self.clearProbeVisuals()
+                self.store.revision += 1
+            }
             self.showToast(cancel ? "Probe discarded" : "Saved \(p.dir.lastPathComponent) · \(p.captured) images")
         }
     }
@@ -540,7 +568,9 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             }
         case .waiting(let ti, let ei, let req, let iso, let since, let matched):
             let actual = cam.exposureDuration
-            let ok = abs(actual - req) / max(req, 1e-6) < 0.12
+            // Within 0.25 EV: the shortest shutters get quantised by the sensor (e.g. 33 us requested, 28 us delivered),
+            // which a 12% linear tolerance flagged as a timeout on every -9 EV shot.
+            let ok = abs(log2(max(actual, 1e-7) / max(req, 1e-7))) < 0.25
             let timedOut = frame.timestamp - since > 1.2
             if ok && matched < 1 {
                 bracket = .waiting(target: ti, evIndex: ei, requested: req, iso: iso, since: since, matched: matched + 1)
@@ -562,8 +592,8 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         let vm = cam.viewMatrix(for: .portrait)   // world -> portrait view space (x right, y up, -z forward)
         var dots: [Dot] = []
         var bestAngle: Float = 999
-        var arrow: Double? = nil
-        var anyTodoVisible = false
+        var best = -1                            // nearest not-done target
+        var bestPC = simd_float4(0, 0, -1, 1)    // ...and where it is in portrait view space
         var capturingTarget = -1
         if case .waiting(let ti, _, _, _, _, _) = bracket { capturingTarget = ti }
         for (i, tg) in p.targets.enumerated() {
@@ -575,20 +605,42 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
                 let onScreen = pt.x > 0 && pt.y > 0 && pt.x < vp.width && pt.y < vp.height
                 if onScreen {
                     dots.append(Dot(id: i, x: pt.x, y: pt.y, state: state))
-                    if !tg.done { anyTodoVisible = true }
                 }
             }
             if !tg.done {
                 let a = angle(tg.dir)
                 if a < bestAngle {
                     bestAngle = a
-                    // Clockwise angle from screen-up toward this target (for an arrow.up symbol).
-                    arrow = atan2(Double(pc.x), Double(pc.y))
+                    best = i
+                    bestPC = pc
                 }
             }
         }
+        // Arrow: shown whenever a target is left, pointing at the nearest one, on screen or not.
+        // Clockwise angle from screen-up (for an arrow.up symbol), from the view-space x/y rather than the projected
+        // point: that is the shortest-rotation direction, and it doesn't mirror for targets behind the camera.
+        var arrow: Double? = nil
+        if best >= 0 {
+            // sin of the angle between the view axis and the target: how well x/y define a direction.
+            let off = simd_length(simd_float2(bestPC.x, bestPC.y)) / max(simd_length(simd_float3(bestPC.x, bestPC.y, bestPC.z)), 1e-6)
+            let a: Double
+            if off > (bestPC.z < 0 ? 0.02 : 0.2) {
+                a = atan2(Double(bestPC.x), Double(bestPC.y))
+            } else if let h = arrowHold, h.target == best {
+                // Dead ahead (inside the ring) or nearly dead behind: x/y are too small to give a steady direction
+                // and every way round is about as short, so keep the last direction instead of letting it spin.
+                a = h.radians
+            } else {
+                // Nothing to keep: tilt up toward a target above the horizon, down toward one below.
+                a = p.targets[best].dir.y >= 0 ? 0 : .pi
+            }
+            arrowHold = (best, a)
+            arrow = a
+        } else {
+            arrowHold = nil
+        }
         shadow.dots = dots
-        shadow.arrowAngle = anyTodoVisible ? nil : arrow
+        shadow.arrowAngle = arrow
         shadow.capturing = capturingTarget >= 0
         shadow.targetsDone = p.targets.filter { $0.done }.count
         if !near {
@@ -619,6 +671,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         meta["requested_iso"] = Double(iso)
         meta["device_iso"] = Double(exposure.currentISO)
         meta["exposure_timeout"] = timedOut
+        meta["global_tone_mapping"] = exposure.locked?.globalToneMapping ?? false
         meta["image"] = name
         p.frames.appendLine(meta)
         let pb = frame.capturedImage

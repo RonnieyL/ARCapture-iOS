@@ -10,6 +10,7 @@ final class ExposureControl {
         var duration: Double   // seconds
         var iso: Float
         var gains: AVCaptureDevice.WhiteBalanceGains
+        var globalToneMapping: Bool
     }
 
     private(set) var locked: Locked?
@@ -39,7 +40,15 @@ final class ExposureControl {
             if d.isWhiteBalanceModeSupported(.locked) {
                 d.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
             }
-            let l = Locked(duration: dur, iso: iso, gains: gains)
+            // Local tone mapping makes the ISP brighten dark frames back up, so a -6 EV shutter change showed up as
+            // only ~2-12x in the pixels. A single global tone curve keeps image brightness proportional to exposure,
+            // which is what the HDR brackets need.
+            var gtm = false
+            if d.activeFormat.isGlobalToneMappingSupported {
+                d.isGlobalToneMappingEnabled = true
+                gtm = true
+            }
+            let l = Locked(duration: dur, iso: iso, gains: gains, globalToneMapping: gtm)
             locked = l
             return l
         } catch {
@@ -84,6 +93,7 @@ final class ExposureControl {
             try d.lockForConfiguration()
             if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
             if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { d.whiteBalanceMode = .continuousAutoWhiteBalance }
+            if d.activeFormat.isGlobalToneMappingSupported { d.isGlobalToneMappingEnabled = false }
             d.unlockForConfiguration()
         } catch {}
     }
@@ -95,6 +105,7 @@ final class ExposureControl {
             "base_duration": l.duration,
             "base_iso": Double(l.iso),
             "wb_gains_rgb": [Double(l.gains.redGain), Double(l.gains.greenGain), Double(l.gains.blueGain)],
+            "global_tone_mapping": l.globalToneMapping,
         ]
     }
 }
