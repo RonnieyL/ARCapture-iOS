@@ -51,6 +51,12 @@ struct LiveState {
     var recDropped = 0
     var recSeconds: Double = 0
     var depthOK = false
+    /// Captured image size in sensor (landscape) orientation.
+    var imageWH = CGSize(width: 3840, height: 2160)
+    /// Width / height of the upright (portrait) camera image.
+    var portraitAspect: CGFloat { imageWH.height / max(imageWH.width, 1) }
+    /// Highest zoom at which the 1080x1920 delivery crop still has at least one sensor pixel per output pixel.
+    var losslessZoom: CGFloat { 1 / max(1080 / max(imageWH.height, 1), 1920 / max(imageWH.width, 1)) }
     // world alignment
     var relocalizing = false
     var aligned: String? = nil
@@ -69,6 +75,11 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     // record settings (main thread)
     @Published var lockExposureForTakes = true
     @Published var takeLabel = ""
+    /// Digital zoom for takes. The video always keeps the full sensor frame; the Record viewfinder shows the
+    /// centred 9:16 crop at this zoom, and meta.json records it so the pipeline makes the same crop.
+    @Published private(set) var zoom: CGFloat = 1
+    static let zoomRange: ClosedRange<CGFloat> = 1...3
+    static let zoomPresets: [CGFloat] = [1, 1.5, 2, 3]
 
     private let frameQueue = DispatchQueue(label: "capture.frames", qos: .userInteractive)
     private let statsQueue = DispatchQueue(label: "capture.stats", qos: .utility)
@@ -142,6 +153,12 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func setViewport(_ s: CGSize) { frameQueue.async { self.viewport = s } }
+
+    /// Main thread. Locked while a take is recording, so one take has one crop.
+    func setZoom(_ z: CGFloat) {
+        guard !live.recording else { return }
+        zoom = min(max(z, Self.zoomRange.lowerBound), Self.zoomRange.upperBound)
+    }
 
     /// If the folder has a scan with a world map and this session isn't aligned to it, say so.
     func offerRelocalization() {
@@ -219,6 +236,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         shadow.aligned = alignedScan
         let res = cam.imageResolution
         shadow.formatText = "\(Int(res.width))\u{00D7}\(Int(res.height))"
+        shadow.imageWH = res
         shadow.depthOK = frame.sceneDepth != nil
 
         switch mode {
@@ -709,6 +727,8 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     private var audioStart: Double = 0
     private var depthWH: [Int] = []
     private var segWH: [Int] = []
+    private var takeZoom: Double = 1
+    private var takeImageWH: [Int] = []
 
     func toggleRecord() {
         if live.recording { stopRecord() } else { startRecord() }
@@ -716,6 +736,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
 
     private func startRecord() {
         let dir = store.newItem(.takes, label: takeLabel)
+        let z = Double(zoom)
         if lockExposureForTakes { frameQueue.async { self.exposure.lockCurrent() } }
         // Audio goes to its own file (synced by host-clock timestamps in meta.json).
         do {
@@ -742,6 +763,8 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             self.takeCount = 0
             self.depthWH = []
             self.segWH = []
+            self.takeZoom = z
+            self.takeImageWH = []
             self.shadow.recording = true
             self.shadow.recFrames = 0
             self.shadow.recDropped = 0
@@ -781,6 +804,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
                 "person_mask": ["file": "person_mask.u8", "wh": self.segWH] as [String: Any],
                 "exposure": self.exposure.meta(),
                 "world": self.worldRef(),
+                "zoom": self.zoomMeta(),
             ]
             if lockFlag { self.exposure.unlock() }
             self.takeDir = nil
@@ -794,6 +818,27 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
+    /// meta.json "zoom": the factor plus the crop it means for a 9:16 delivery, in upright (portrait) pixels.
+    /// Same rule as the pipeline (extract_plate.py / arcap_common.cover_fit): cover-fit the upright frame into
+    /// 9:16, then scale by `factor` about the centre.
+    private func zoomMeta() -> [String: Any] {
+        var d: [String: Any] = [
+            "factor": takeZoom,
+            "output_aspect": "9:16",
+            "note": "video.mov and the intrinsics are always the full sensor frame. The viewfinder showed the centred 9:16 cover-fit crop of the upright frame, scaled by factor; crop the same way in post.",
+        ]
+        if takeImageWH.count == 2 {
+            let wr = Double(takeImageWH[1]), hr = Double(takeImageWH[0])   // upright = sensor rotated 90 deg
+            var cw = wr, ch = hr
+            if wr / hr > 9.0 / 16.0 { cw = hr * 9.0 / 16.0 } else { ch = wr * 16.0 / 9.0 }
+            cw /= takeZoom; ch /= takeZoom
+            let r = { (v: Double) in (v * 10).rounded() / 10 }
+            d["crop_upright_px"] = [r((wr - cw) / 2), r((hr - ch) / 2), r(cw), r(ch)]
+            d["lossless_up_to"] = r(1 / max(1080 / wr, 1920 / hr) * 100) / 100
+        }
+        return d
+    }
+
     private func recordFrame(_ frame: ARFrame) {
         guard shadow.recording, let dir = takeDir else { return }
         let pb = frame.capturedImage
@@ -801,6 +846,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             writer = try? TakeWriter(url: dir.appendingPathComponent("video.mov"),
                                      width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))
             takeStartT = frame.timestamp
+            takeImageWH = [CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb)]
         }
         guard let w = writer else { return }
         let wrote = w.append(pb, time: frame.timestamp)

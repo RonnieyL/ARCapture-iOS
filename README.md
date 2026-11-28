@@ -14,6 +14,9 @@ A barebones iPhone capture app for compositing CG into real footage. It has thre
    - a person mask, when the device supports it;
    - audio, as a separate file.
    - Exposure and white balance are locked by default. Tap **Align** to relocalize against the folder's scan, so takes, probes and the mesh share one coordinate frame.
+   - **Zoom:** tap 1×, 1.5×, 2× or 3×, or pinch. The viewfinder shows the 9:16 delivery frame at that zoom; the zoom is locked while a take records.
+     - It's digital. ARKit only tracks on the main 1× camera, so `video.mov` always keeps the full frame and `meta.json` records the zoom; the pipeline makes the same crop in post, with the camera track intact.
+     - 4K held upright is 2160×3840, so up to 2× still gives full 1080×1920. Above that the chip says **Softer than 1080p**.
 
 **Files** (fourth tab, or tap the folder pill top-left) keep everything for one location or video together. Folders can nest (e.g. `kitchen/day2`); open one and tap **Capture here** to send new scans, probes and takes into it. Swipe or long-press to rename, delete (folders ask first) or share/AirDrop.
 
@@ -62,7 +65,8 @@ Projects/<folder>/
     frames.jsonl           one line per image: target, ev, requested vs reported exposure, pose, intrinsics
     images/t03_ev-6_0011.jpg
   takes/take_001_<label>/
-    meta.json              frame count, dropped frames, audio offset, exposure lock, world epoch / aligned scan
+    meta.json              frame count, dropped frames, audio offset, exposure lock, world epoch / aligned scan,
+                           zoom (factor, the 9:16 crop it means in upright pixels, lossless limit)
     video.mov              HEVC, sensor orientation (the track carries a 90° display rotation)
     frames.jsonl           one line per ARFrame: index, video_frame, depth_index, mask_index, pose, intrinsics, exposure
     depth.u16              concatenated depth frames (index × w × h × 2 bytes)
@@ -78,6 +82,7 @@ Projects/<folder>/
 `tools/read_capture.py` loads any of these folders with numpy.
 
 ## Known limits / to verify on device
+- **Zoomed viewfinder:** above 1× the preview is the screen-resolution preview magnified, so it looks softer than the recording will.
 - **4K plus depth:** the app falls back to the default video format if ARKit rejects 4K with LiDAR depth on this device (a toast says so).
 - **Exposure switching speed:** the probe brackets wait until ARKit reports the requested exposure (up to 1.2 s per step). Any image saved after a timeout is flagged `exposure_timeout: true`.
 - **Image format:** probe and keyframe images are 8-bit, ISP-processed JPEGs. While exposure is locked (probes and takes) the app switches the camera to a single global tone curve, so brackets scale with exposure; earlier captures were locally tone-mapped (−6 EV came out only ~2–12× darker, not 64×).

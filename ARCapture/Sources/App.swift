@@ -13,10 +13,57 @@ struct ARCaptureApp: App {
     }
 }
 
+/// Hosts the shared ARView. With `imageAspect` set (Record), the ARView takes the camera image's aspect, is
+/// cover-fitted into the host and scaled by `zoom` about the centre, and the host clips: the viewfinder then shows
+/// exactly the crop the pipeline makes (arcap_common.cover_fit with zoom). Otherwise the ARView fills the host.
 struct ARViewContainer: UIViewRepresentable {
     let arView: ARView
-    func makeUIView(context: Context) -> ARView { arView }
-    func updateUIView(_ uiView: ARView, context: Context) {}
+    var zoom: CGFloat = 1
+    var imageAspect: CGFloat? = nil
+    func makeUIView(context: Context) -> ARHostView { ARHostView(arView: arView) }
+    func updateUIView(_ v: ARHostView, context: Context) {
+        let jump = abs(v.zoom - zoom) > 0.2   // preset taps animate; pinches track the fingers
+        v.imageAspect = imageAspect
+        v.zoom = zoom
+        if jump { UIView.animate(withDuration: 0.18) { v.layoutIfNeeded() } }
+    }
+}
+
+final class ARHostView: UIView {
+    let arView: ARView
+    var zoom: CGFloat = 1 { didSet { if zoom != oldValue { setNeedsLayout() } } }
+    var imageAspect: CGFloat? = nil { didSet { if imageAspect != oldValue { setNeedsLayout() } } }
+
+    init(arView: ARView) {
+        self.arView = arView
+        super.init(frame: .zero)
+        clipsToBounds = true
+        backgroundColor = .black
+        addSubview(arView)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        var size = bounds.size
+        if let a = imageAspect, a > 0, size.width > 0, size.height > 0 {
+            size = size.width / size.height > a ? CGSize(width: size.width, height: size.width / a)
+                                                : CGSize(width: size.height * a, height: size.height)
+        }
+        // bounds and center ignore the transform, so set them directly (no reset to identity, which would make an
+        // animated preset tap start from 1x). The transform only magnifies the rendered layer, so the drawable
+        // stays screen-sized while zoomed.
+        let b = CGRect(origin: .zero, size: size)
+        if arView.bounds != b { arView.bounds = b }
+        arView.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        arView.transform = CGAffineTransform(scaleX: zoom, y: zoom)
+    }
+}
+
+/// The 9:16 delivery frame, as large as fits in `s`, centred.
+func deliveryBox(in s: CGSize) -> CGSize {
+    s.width / max(s.height, 1) < 9.0 / 16.0 ? CGSize(width: s.width, height: s.width * 16 / 9)
+                                             : CGSize(width: s.height * 9 / 16, height: s.height)
 }
 
 /// Bottom-bar tabs. UI only: scan/light/record map to an AR `Mode`; Files has none, so the AR session keeps its last mode.
@@ -37,17 +84,40 @@ enum AppTab: CaseIterable, Hashable {
 struct RootView: View {
     @ObservedObject var ar = ARManager.shared
     @State private var tab: AppTab = .scan
+    @State private var pinchBase: CGFloat? = nil
 
     private var busy: Bool { ar.live.scanning || ar.live.probeActive || ar.live.recording }
 
     var body: some View {
         ZStack {
+            Color.black.ignoresSafeArea()
             GeometryReader { g in
-                ARViewContainer(arView: ar.arView)
+                // Record shows the 9:16 delivery frame at the take's zoom; Scan and Light stay full screen.
+                let rec = tab == .record
+                let box = rec ? deliveryBox(in: g.size) : g.size
+                ARViewContainer(arView: ar.arView, zoom: rec ? ar.zoom : 1, imageAspect: rec ? ar.live.portraitAspect : nil)
+                    .frame(width: box.width, height: box.height)
+                    .overlay { Rectangle().stroke(Color.white.opacity(rec ? 0.35 : 0), lineWidth: 1) }
+                    .position(x: g.size.width / 2, y: g.size.height / 2)
                     .onAppear { ar.setViewport(g.size) }
                     .onChange(of: g.size) { _, s in ar.setViewport(s) }
             }
             .ignoresSafeArea()
+
+            if tab == .record && !ar.live.recording {
+                // Pinch anywhere on the viewfinder; the controls above stay tappable.
+                Color.clear
+                    .contentShape(Rectangle())
+                    .ignoresSafeArea()
+                    .gesture(
+                        MagnifyGesture()
+                            .onChanged { v in
+                                if pinchBase == nil { pinchBase = ar.zoom }
+                                ar.setZoom((pinchBase ?? 1) * v.magnification)
+                            }
+                            .onEnded { _ in pinchBase = nil }
+                    )
+            }
 
             if tab == .light { LightOverlay(live: ar.live).ignoresSafeArea() }
             if tab == .files { Color.black.ignoresSafeArea() }
@@ -332,16 +402,52 @@ struct RecordPanel: View {
                         .tint(.white)
                 }
             }
+            if !l.recording { ZoomPresets() }
             HStack(spacing: 6) {
                 Chip(text: l.formatText)
                 Chip(text: "Depth", ok: l.depthOK)
                 if l.recording {
+                    if ar.zoom > 1.01 { Chip(text: zoomText(ar.zoom)) }
                     Chip(text: "\(l.recFrames) f")
                     if l.recDropped > 0 { Chip(text: "\(l.recDropped) dropped") }
                 }
+                if ar.zoom > l.losslessZoom + 0.01 { Chip(text: "Softer than 1080p") }
             }
             ShutterButton(active: l.recording, color: .red) { ar.toggleRecord() }
         }
         .foregroundStyle(.white)
+    }
+}
+
+func zoomText(_ z: CGFloat) -> String {
+    abs(z - z.rounded()) < 0.05 ? "\(Int(z.rounded()))\u{00D7}" : String(format: "%.1f\u{00D7}", z)
+}
+
+/// Zoom buttons for Record (pinch for anything in between). Digital: the crop is applied in post.
+struct ZoomPresets: View {
+    @ObservedObject var ar = ARManager.shared
+    var body: some View {
+        let onPreset = ARManager.zoomPresets.contains { abs($0 - ar.zoom) < 0.05 }
+        HStack(spacing: 6) {
+            ForEach(ARManager.zoomPresets, id: \.self) { z in
+                let on = abs(z - ar.zoom) < 0.05
+                Button { ar.setZoom(z) } label: {
+                    Text(zoomText(z))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .frame(minWidth: 44, minHeight: 30)
+                        .foregroundStyle(on ? Color.black : Color.white)
+                        .background(on ? Color.yellow : Color.white.opacity(0.15), in: Capsule())
+                }
+            }
+            if !onPreset {
+                Text(zoomText(ar.zoom))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .frame(minWidth: 44, minHeight: 30)
+                    .foregroundStyle(Color.black)
+                    .background(Color.yellow, in: Capsule())
+            }
+        }
+        .padding(4)
+        .background(.ultraThinMaterial, in: Capsule())
     }
 }
