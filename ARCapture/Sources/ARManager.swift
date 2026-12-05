@@ -4,6 +4,8 @@ import RealityKit
 import AVFoundation
 import SwiftUI
 import simd
+import ImageIO
+import ReplayKit
 
 /// JSON null for missing values.
 func opt(_ v: Any?) -> Any { v ?? NSNull() }
@@ -69,6 +71,10 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var live = LiveState()
     @Published var toast: String? = nil
     @Published private(set) var mode: Mode = .scan
+    @Published private(set) var characterPlacementActive = false
+    @Published private(set) var characterPlaced = false
+    @Published private(set) var probeLightingActive = false
+    @Published private(set) var probeHDRProcessing = false
 
     // probe settings (main thread)
     @Published var evs: [Double] = [0, -3, -6]
@@ -94,11 +100,17 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     private var epoch = UUID().uuidString
     private var alignedScan: String? = nil
     private var relocalizing = false
+    private var characterAnchor: AnchorEntity?
+    private var probeLightEntity: Entity?
+    private var probeLightAnchor: AnchorEntity?
+    private var replayKitRecording = false
+    private var compositeOutputURL: URL?
 
     override init() {
         arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
         super.init()
-        arView.renderOptions = [.disableMotionBlur, .disableDepthOfField, .disableCameraGrain, .disableHDR, .disableGroundingShadows, .disablePersonOcclusion]
+        arView.renderOptions = [.disableMotionBlur, .disableDepthOfField, .disableCameraGrain, .disableHDR]
+        arView.environment.sceneUnderstanding.options.insert(.occlusion)
         arView.session.delegate = self
         arView.session.delegateQueue = frameQueue
         UIApplication.shared.isIdleTimerDisabled = true
@@ -109,6 +121,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
 
     private func makeConfig(_ m: Mode, map: ARWorldMap? = nil) -> ARWorldTrackingConfiguration {
         let c = ARWorldTrackingConfiguration()
+        c.isLightEstimationEnabled = true
         if use4K, let f = ARWorldTrackingConfiguration.recommendedVideoFormatFor4KResolution {
             c.videoFormat = f
         }
@@ -126,6 +139,10 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         case .light:
             c.planeDetection = [.horizontal]
         case .record:
+            c.planeDetection = [.horizontal]
+            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+                c.sceneReconstruction = .mesh
+            }
             if ARWorldTrackingConfiguration.supportsFrameSemantics([.sceneDepth, .personSegmentationWithDepth]) {
                 c.frameSemantics.insert(.personSegmentationWithDepth)
             }
@@ -143,6 +160,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     func setMode(_ m: Mode) {
         guard m != mode else { return }
         mode = m
+        if m != .record { clearCharacter() }
         if m != .light { clearProbeVisuals() }   // the probe marker and floor disc belong to the Light tab only
         arView.session.run(makeConfig(m))   // no reset: keeps the same world frame
         applyDebug()
@@ -158,6 +176,161 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     func setZoom(_ z: CGFloat) {
         guard !live.recording else { return }
         zoom = min(max(z, Self.zoomRange.lowerBound), Self.zoomRange.upperBound)
+    }
+
+    /// Begin or cancel tap-to-place in the live Record viewfinder.
+    func beginCharacterPlacement() {
+        guard mode == .record, !live.recording else { return }
+        if characterPlacementActive {
+            characterPlacementActive = false
+            showToast("Placement cancelled")
+        } else {
+            characterPlacementActive = true
+            showToast("Tap the ground where the character should stand")
+        }
+    }
+
+    /// Places a lightweight placeholder character at the horizontal surface under the tap.
+    func placeCharacter(at point: CGPoint) {
+        guard mode == .record, characterPlacementActive, !live.recording else { return }
+        guard let hit = arView.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first else {
+            showToast("Point at a visible ground surface and try again")
+            return
+        }
+
+        clearCharacter()
+        let position = hit.worldTransform.columns.3
+        let anchor = AnchorEntity(world: hit.worldTransform)
+        let character = Self.makePlaceholderCharacter()
+        if #available(iOS 18.0, *), probeLightingActive, let probeLightEntity {
+            character.components.set(ImageBasedLightReceiverComponent(imageBasedLight: probeLightEntity))
+        }
+        if let camera = arView.session.currentFrame?.camera.transform.columns.3 {
+            let dx = camera.x - position.x
+            let dz = camera.z - position.z
+            if abs(dx) + abs(dz) > 0.001 {
+                character.orientation = simd_quatf(angle: atan2(-dx, -dz), axis: simd_float3(0, 1, 0))
+            }
+        }
+        anchor.addChild(character)
+        arView.scene.addAnchor(anchor)
+        characterAnchor = anchor
+        characterPlaced = true
+        characterPlacementActive = false
+        showToast("Character placed · move it with Place Character")
+    }
+
+    func removeCharacter() {
+        clearCharacter()
+        showToast("Character removed")
+    }
+
+    /// Loads the most recently captured probe HDRI in the active project and applies it to the character.
+    /// ProbeHDRIProcessor creates the HDRI on-device when a Light probe finishes.
+    func applyLatestProbeLighting() {
+        guard #available(iOS 18.0, *) else {
+            showToast("Probe HDR lighting needs iOS 18; ARKit lighting is active")
+            return
+        }
+        let probes = store.items(.light).reversed()
+        guard let probeFolder = probes.first(where: {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("probe_preview.png").path)
+                || FileManager.default.fileExists(atPath: $0.appendingPathComponent("frames.jsonl").path)
+        }) else {
+            showToast("No Light probe frames found in this project")
+            return
+        }
+        let preview = probeFolder.appendingPathComponent("probe_preview.png")
+        if FileManager.default.fileExists(atPath: preview.path) {
+            loadProbeLighting(from: preview)
+        } else {
+            probeHDRProcessing = true
+            showToast("Preparing probe lighting from saved frames")
+            FrameIO.ioQueue.async {
+                do {
+                    try ProbeHDRIProcessor.generate(in: probeFolder)
+                    DispatchQueue.main.async {
+                        self.probeHDRProcessing = false
+                        self.loadProbeLighting(from: preview)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self.probeHDRProcessing = false
+                        self.showToast("Couldn’t build probe panorama: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadProbeLighting(from url: URL) {
+        guard #available(iOS 18.0, *) else { return }
+        Task { @MainActor in
+            do {
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                    self.showToast("Couldn’t read generated probe_preview.png")
+                    return
+                }
+                let environment = try await EnvironmentResource(equirectangular: image, withName: UUID().uuidString)
+                let light = Entity()
+                light.components.set(ImageBasedLightComponent(source: .single(environment), intensityExponent: 0))
+                let anchor = AnchorEntity(world: .zero)
+                anchor.addChild(light)
+                if let old = self.probeLightAnchor { self.arView.scene.removeAnchor(old) }
+                self.arView.scene.addAnchor(anchor)
+                self.probeLightEntity = light
+                self.probeLightAnchor = anchor
+                if let model = self.characterAnchor?.children.first {
+                    model.components.set(ImageBasedLightReceiverComponent(imageBasedLight: light))
+                }
+                self.probeLightingActive = true
+                self.showToast("Probe lighting applied")
+            } catch {
+                self.showToast("Couldn’t load probe panorama: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func clearCharacter() {
+        if let characterAnchor { arView.scene.removeAnchor(characterAnchor) }
+        characterAnchor = nil
+        characterPlaced = false
+        characterPlacementActive = false
+    }
+
+    /// Small matte teddy placeholder so the live placement path works before a production USDZ is added.
+    private static func makePlaceholderCharacter() -> Entity {
+        let root = Entity()
+        func plush(_ color: UIColor, metallic: Float = 1.0, roughness: Float = 0.04) -> PhysicallyBasedMaterial {
+            var material = PhysicallyBasedMaterial()
+            material.baseColor = .init(tint: color)
+            material.roughness = .init(floatLiteral: roughness)
+            material.metallic = .init(floatLiteral: metallic)
+            return material
+        }
+        let fur = plush(UIColor(red: 0.58, green: 0.34, blue: 0.17, alpha: 1))
+        let muzzle = plush(UIColor(red: 0.82, green: 0.65, blue: 0.45, alpha: 1))
+        let dark = plush(UIColor(white: 0.045, alpha: 1))
+
+        func sphere(_ radius: Float, _ position: SIMD3<Float>, _ material: PhysicallyBasedMaterial, scale: SIMD3<Float> = SIMD3<Float>(repeating: 1)) {
+            let part = ModelEntity(mesh: .generateSphere(radius: radius), materials: [material])
+            part.position = position
+            part.scale = scale
+            root.addChild(part)
+        }
+        // A ~46 cm figure: round body, oversized head, ears, paws, muzzle and eyes.
+        sphere(0.14, SIMD3<Float>(0, 0.17, 0), fur, scale: SIMD3<Float>(0.88, 1.0, 0.72))
+        sphere(0.115, SIMD3<Float>(0, 0.35, 0), fur, scale: SIMD3<Float>(1.0, 0.94, 0.88))
+        for x in [Float(-0.083), 0.083] {
+            sphere(0.047, SIMD3<Float>(x, 0.435, 0), fur)
+            sphere(0.014, SIMD3<Float>(x * 0.55, 0.365, -0.099), dark)
+            sphere(0.060, SIMD3<Float>(x * 1.55, 0.19, 0), fur, scale: SIMD3<Float>(1.0, 0.78, 0.8))
+            sphere(0.068, SIMD3<Float>(x * 1.35, 0.055, -0.025), fur, scale: SIMD3<Float>(1.1, 0.65, 1.0))
+        }
+        sphere(0.050, SIMD3<Float>(0, 0.322, -0.086), muzzle, scale: SIMD3<Float>(1.0, 0.72, 0.72))
+        sphere(0.014, SIMD3<Float>(0, 0.34, -0.124), dark, scale: SIMD3<Float>(1.2, 0.8, 0.65))
+        return root
     }
 
     /// If the folder has a scan with a world map and this session isn't aligned to it, say so.
@@ -176,6 +349,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             showToast("No saved scan map in this folder")
             return
         }
+        clearCharacter()
         let name = scan.lastPathComponent
         frameQueue.async {
             self.epoch = UUID().uuidString
@@ -290,6 +464,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func startScan() {
+        clearCharacter()
         let dir = store.newItem(.scans)
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("images"), withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("depth"), withIntermediateDirectories: true)
@@ -530,6 +705,25 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             } else {
                 self.writeProbeMeta(isFinal: true)
                 p.frames.close()
+                if p.captured > 0 {
+                    let probeFolder = p.dir
+                    // This is queued behind all JPEG writes on the serial IO queue.
+                    DispatchQueue.main.async { self.probeHDRProcessing = true }
+                    FrameIO.ioQueue.async {
+                        do {
+                            try ProbeHDRIProcessor.generate(in: probeFolder)
+                            DispatchQueue.main.async {
+                                self.probeHDRProcessing = false
+                                self.showToast("Probe saved · HDR ready")
+                            }
+                        } catch {
+                            DispatchQueue.main.async {
+                                self.probeHDRProcessing = false
+                                self.showToast("Probe saved; HDR merge failed: \(error.localizedDescription)")
+                            }
+                        }
+                    }
+                }
             }
             self.probe = nil
             self.finishing = false
@@ -735,8 +929,15 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func startRecord() {
+        guard !characterPlacementActive else {
+            showToast("Tap the ground or cancel character placement first")
+            return
+        }
         let dir = store.newItem(.takes, label: takeLabel)
         let z = Double(zoom)
+        let compositeURL = dir.appendingPathComponent("composite.mov")
+        compositeOutputURL = compositeURL
+        replayKitRecording = false
         if lockExposureForTakes { frameQueue.async { self.exposure.lockCurrent() } }
         // Audio goes to its own file (synced by host-clock timestamps in meta.json).
         do {
@@ -753,6 +954,25 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             audio = nil
         }
         live.recording = true
+        let screenRecorder = RPScreenRecorder.shared()
+        if screenRecorder.isAvailable {
+            screenRecorder.isMicrophoneEnabled = false
+            screenRecorder.startRecording { error in
+                if let error {
+                    self.showToast("Composite capture unavailable: \(error.localizedDescription)")
+                } else {
+                    if self.live.recording {
+                        self.replayKitRecording = true
+                    } else {
+                        screenRecorder.stopRecording(withOutput: compositeURL) { stopError in
+                            if let stopError { self.showToast("Composite save failed: \(stopError.localizedDescription)") }
+                        }
+                    }
+                }
+            }
+        } else {
+            showToast("Screen capture unavailable; camera take will still record")
+        }
         frameQueue.async {
             self.takeDir = dir
             self.writer = nil
@@ -780,6 +1000,21 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         let audioOK = audio != nil
         audio = nil
         let aStart = audioStart
+        let hadComposite = replayKitRecording
+        replayKitRecording = false
+        let compositeURL = compositeOutputURL
+        compositeOutputURL = nil
+        let screenGroup = DispatchGroup()
+        if hadComposite, let compositeURL {
+            screenGroup.enter()
+            RPScreenRecorder.shared().stopRecording(withOutput: compositeURL) { error in
+                if let error {
+                    try? FileManager.default.removeItem(at: compositeURL)
+                    self.showToast("Composite save failed: \(error.localizedDescription)")
+                }
+                screenGroup.leave()
+            }
+        }
         frameQueue.async {
             self.shadow.recording = false
             guard let dir = self.takeDir else { return }
@@ -799,6 +1034,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
                 "audio_start_t": opt(audioOK ? aStart : nil),
                 "audio_offset_s": opt(audioOK ? aStart - first : nil),
                 "video": "video.mov (HEVC, sensor orientation; track has a 90 deg display rotation)",
+                "composite_video": hadComposite ? "composite.mov (ReplayKit screen capture with AR overlay and app UI)" : NSNull(),
                 "depth": ["file": "depth.u16", "wh": self.depthWH, "unit": "mm", "note": "one frame per frames.jsonl line with depth_index"] as [String: Any],
                 "depth_confidence": ["file": "depth_conf.u8", "wh": self.depthWH] as [String: Any],
                 "person_mask": ["file": "person_mask.u8", "wh": self.segWH] as [String: Any],
@@ -812,9 +1048,11 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             let finish = {
                 FrameIO.writeJSON(meta, to: dir.appendingPathComponent("meta.json"))
                 DispatchQueue.main.async { self.store.revision += 1 }
-                self.showToast("Saved \(dir.lastPathComponent) · \(frames) frames")
+                let compositeNote = hadComposite ? " · composite saved" : " · no composite"
+                self.showToast("Saved \(dir.lastPathComponent) · \(frames) camera frames\(compositeNote)")
             }
-            if let w = w { w.finish(finish) } else { finish() }
+            if let w { w.finish { screenGroup.notify(queue: self.frameQueue, execute: finish) } }
+            else { screenGroup.notify(queue: self.frameQueue, execute: finish) }
         }
     }
 
@@ -872,4 +1110,5 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         shadow.recDropped = w.dropped
         shadow.recSeconds = frame.timestamp - takeStartT
     }
+
 }

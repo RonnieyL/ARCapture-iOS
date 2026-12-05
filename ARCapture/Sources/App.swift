@@ -98,13 +98,24 @@ struct RootView: View {
                 ARViewContainer(arView: ar.arView, zoom: rec ? ar.zoom : 1, imageAspect: rec ? ar.live.portraitAspect : nil)
                     .frame(width: box.width, height: box.height)
                     .overlay { Rectangle().stroke(Color.white.opacity(rec ? 0.35 : 0), lineWidth: 1) }
+                    .overlay {
+                        if rec && ar.characterPlacementActive && !ar.live.recording {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    SpatialTapGesture().onEnded { value in
+                                        ar.placeCharacter(at: value.location)
+                                    }
+                                )
+                        }
+                    }
                     .position(x: g.size.width / 2, y: g.size.height / 2)
                     .onAppear { ar.setViewport(g.size) }
                     .onChange(of: g.size) { _, s in ar.setViewport(s) }
             }
             .ignoresSafeArea()
 
-            if tab == .record && !ar.live.recording {
+            if tab == .record && !ar.live.recording && !ar.characterPlacementActive {
                 // Pinch anywhere on the viewfinder; the controls above stay tappable.
                 Color.clear
                     .contentShape(Rectangle())
@@ -318,14 +329,27 @@ struct LightPanel: View {
                         .buttonStyle(PillButton(fill: .white, text: .black))
                 }
             } else {
-                Picker("Brackets", selection: $ar.evs) {
-                    Text("0 / −3 / −6 EV").tag([0.0, -3.0, -6.0])
-                    Text("0 / −3 / −6 / −9 EV").tag([0.0, -3.0, -6.0, -9.0])
+                if ar.probeHDRProcessing {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(.white)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Building probe HDR…").font(.system(size: 14, weight: .semibold, design: .rounded))
+                            Text("Merging exposures and aligning the panorama")
+                                .font(.system(size: 11, weight: .medium, design: .rounded)).opacity(0.8)
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                } else {
+                    Picker("Brackets", selection: $ar.evs) {
+                        Text("0 / −3 / −6 EV").tag([0.0, -3.0, -6.0])
+                        Text("0 / −3 / −6 / −9 EV").tag([0.0, -3.0, -6.0, -9.0])
+                    }
+                    .pickerStyle(.segmented)
+                    Hint(text: "Stand where the CG goes and hold the phone where its body will be (a dog \u{2248} knee height, a person \u{2248} chest). Height is measured automatically. Capture as many probes as you like.")
+                    Button("Start probe here") { ar.startProbeHere() }
+                        .buttonStyle(PillButton(fill: .white, text: .black))
                 }
-                .pickerStyle(.segmented)
-                Hint(text: "Stand where the CG goes and hold the phone where its body will be (a dog \u{2248} knee height, a person \u{2248} chest). Height is measured automatically. Capture as many probes as you like.")
-                Button("Start probe here") { ar.startProbeHere() }
-                    .buttonStyle(PillButton(fill: .white, text: .black))
             }
         }
         .foregroundStyle(.white)
@@ -383,7 +407,29 @@ struct RecordPanel: View {
     @ObservedObject var ar = ARManager.shared
     var body: some View {
         let l = ar.live
-        VStack(spacing: 12) {
+        VStack(spacing: 7) {
+            if ar.characterPlacementActive && !l.recording {
+                HStack(spacing: 10) {
+                    Label("Tap the ground to place the bear", systemImage: "hand.tap")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    Spacer(minLength: 4)
+                    Button("Cancel") { ar.beginCharacterPlacement() }
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(.black.opacity(0.35), in: Capsule())
+            } else {
+            if ar.probeHDRProcessing {
+                HStack(spacing: 8) {
+                    ProgressView().tint(.white)
+                    Text("Preparing probe lighting…")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                }
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(.ultraThinMaterial, in: Capsule())
+            }
             if l.recording {
                 Text(String(format: "%02ld:%04.1f", Int(l.recSeconds) / 60, l.recSeconds.truncatingRemainder(dividingBy: 60)))
                     .font(.system(size: 22, weight: .semibold, design: .monospaced))
@@ -403,6 +449,39 @@ struct RecordPanel: View {
                 }
             }
             if !l.recording { ZoomPresets() }
+            if !l.recording {
+                Button { ar.applyLatestProbeLighting() } label: {
+                    Label(ar.probeHDRProcessing ? "Preparing…" : (ar.probeLightingActive ? "Refresh probe lighting" : "Use latest probe HDR"), systemImage: "light.beacon.max")
+                }
+                .buttonStyle(PillButton(fill: ar.probeLightingActive ? Color.yellow.opacity(0.28) : Color.white.opacity(0.16)))
+                .disabled(ar.probeHDRProcessing)
+                HStack(spacing: 8) {
+                    Button { ar.beginCharacterPlacement() } label: {
+                        Label(
+                            ar.characterPlacementActive ? "Cancel placement" : (ar.characterPlaced ? "Move character" : "Place character"),
+                            systemImage: ar.characterPlacementActive ? "xmark" : "figure.stand"
+                        )
+                    }
+                    .buttonStyle(PillButton(
+                        fill: ar.characterPlacementActive ? Color.yellow : Color.white.opacity(0.16),
+                        text: ar.characterPlacementActive ? .black : .white
+                    ))
+
+                    if ar.characterPlaced {
+                        Button { ar.removeCharacter() } label: {
+                            Label("Remove", systemImage: "trash")
+                        }
+                        .buttonStyle(PillButton(fill: Color.white.opacity(0.16)))
+                    }
+                }
+                if ar.characterPlacementActive {
+                    Hint(text: "Tap the live view where the character’s feet should touch the ground")
+                } else if ar.characterPlaced {
+                    Text("Character is anchored in the live scene")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+            }
             HStack(spacing: 6) {
                 Chip(text: l.formatText)
                 Chip(text: "Depth", ok: l.depthOK)
@@ -414,6 +493,7 @@ struct RecordPanel: View {
                 if ar.zoom > l.losslessZoom + 0.01 { Chip(text: "Softer than 1080p") }
             }
             ShutterButton(active: l.recording, color: .red) { ar.toggleRecord() }
+            }
         }
         .foregroundStyle(.white)
     }

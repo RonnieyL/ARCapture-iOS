@@ -17,6 +17,9 @@ A barebones iPhone capture app for compositing CG into real footage. It has thre
    - **Zoom:** tap 1×, 1.5×, 2× or 3×, or pinch. The viewfinder shows the 9:16 delivery frame at that zoom; the zoom is locked while a take records.
      - It's digital. ARKit only tracks on the main 1× camera, so `video.mov` always keeps the full frame and `meta.json` records the zoom; the pipeline makes the same crop in post, with the camera track intact.
      - 4K held upright is 2160×3840, so up to 2× still gives full 1080×1920. Above that the chip says **Softer than 1080p**.
+   - **Live character preview:** tap **Place character**, then tap a visible ground surface in the viewfinder. A temporary mannequin stays anchored in the AR scene; tap **Move character** to reposition it or **Remove** to clear it. Record mode enables ARKit light estimation and LiDAR mesh occlusion where supported.
+     - **Probe lighting:** when a Light probe finishes, the app merges its exposure brackets and camera views into `probe.hdr` plus a tone-mapped `probe_preview.png` on-device. In Record, tap **Use latest probe HDR** to apply the preview panorama using RealityKit image-based lighting (iOS 18+). If a preview is missing but probe frames are present, the app rebuilds it on demand. ARKit lighting continues to provide the live camera estimate. The Mac `tools/probe_hdri.py` script remains available for comparison or older captures.
+     - The small teddy is a placeholder until a production USDZ/Reality character is added. `video.mov` remains the full-resolution camera plate; ReplayKit also records `composite.mov` with the on-screen AR view and virtual content. The composite includes visible app controls.
 
 **Files** (fourth tab, or tap the folder pill top-left) keep everything for one location or video together. Folders can nest (e.g. `kitchen/day2`); open one and tap **Capture here** to send new scans, probes and takes into it. Swipe or long-press to rename, delete (folders ask first) or share/AirDrop.
 
@@ -68,6 +71,7 @@ Projects/<folder>/
     meta.json              frame count, dropped frames, audio offset, exposure lock, world epoch / aligned scan,
                            zoom (factor, the 9:16 crop it means in upright pixels, lossless limit)
     video.mov              HEVC, sensor orientation (the track carries a 90° display rotation)
+    composite.mov          optional ReplayKit capture of the app screen with AR virtual content and visible UI
     frames.jsonl           one line per ARFrame: index, video_frame, depth_index, mask_index, pose, intrinsics, exposure
     depth.u16              concatenated depth frames (index × w × h × 2 bytes)
     depth_conf.u8          concatenated confidence frames
