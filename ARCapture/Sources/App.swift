@@ -156,7 +156,17 @@ struct RootView: View {
                             case .light: LightPanel()
                             case .record: RecordPanel()
                             case .interact:
-                                Hint(text: character.isPlaced ? "Tap the ground to move the fox" : "Tap the ground to place the fox")
+                                VStack(spacing: 8) {
+                                    Hint(text: character.isPlaced ? "Tap the ground to move the fox" : "Tap the ground to place the fox")
+                                    Picker("Ground interaction", selection: $character.surface) {
+                                        ForEach(GroundSurface.allCases, id: \.self) { surface in
+                                            Text(surface.rawValue).tag(surface)
+                                        }
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .padding(6)
+                                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                                }
                             case .files: EmptyView()
                             }
                         }
@@ -171,6 +181,7 @@ struct RootView: View {
             .animation(.easeOut(duration: 0.2), value: ar.toast)
         }
         .onAppear { ar.start() }
+        .onChange(of: character.surface) { _, _ in character.refreshSurface(in: ar.arView) }
         .onChange(of: tab) { previous, t in
             if previous == .interact { character.clear() }
             if let m = t.mode { ar.setMode(m) }

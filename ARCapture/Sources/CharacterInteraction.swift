@@ -7,8 +7,10 @@ import simd
 @MainActor
 final class CharacterInteraction: ObservableObject {
     @Published private(set) var isPlaced = false
+    @Published var surface: GroundSurface = .off
 
     private var anchor: AnchorEntity?
+    private var ground: GroundInteraction?
     private let body = Entity()
     private var idle: Entity?
     private var walk: Entity?
@@ -56,6 +58,7 @@ final class CharacterInteraction: ObservableObject {
         anchor = groundAnchor
         isPlaced = true
         show(idle)
+        refreshSurface(in: view)
         return nil
     }
 
@@ -70,6 +73,8 @@ final class CharacterInteraction: ObservableObject {
         body.transform = Transform()
         if let anchor { anchor.scene?.removeAnchor(anchor) }
         anchor = nil
+        ground = nil
+        surface = .off
         idle = nil
         walk = nil
         planeID = nil
@@ -80,41 +85,70 @@ final class CharacterInteraction: ObservableObject {
 
     private func move(to position: SIMD3<Float>, in view: ARView) {
         guard simd_distance(body.position, position) > 0.01 else { return }
+        if destination == nil, let walk, animationOwner(in: walk) != nil { show(walk) }
         destination = position
+        startUpdates(in: view)
+    }
+
+    func refreshSurface(in view: ARView) {
+        ground?.root.removeFromParent()
+        ground = nil
+        guard let anchor, surface != .off, let patch = GroundInteraction(surface: surface) else { return }
+        anchor.addChild(patch.root)
+        ground = patch
+        startUpdates(in: view)
+    }
+
+    private func startUpdates(in view: ARView) {
         guard motion == nil else { return }
-        if let walk, animationOwner(in: walk) != nil { show(walk) }
         motion = Task { [weak self, weak view] in
             var lastTime = CACurrentMediaTime()
             while !Task.isCancelled, let view {
                 let now = CACurrentMediaTime()
-                let delta = Float(min(now - lastTime, 0.05))
+                let delta = Float(now - lastTime)
                 lastTime = now
-                guard self?.step(seconds: delta, in: view) == true else { return }
+                guard self?.update(seconds: delta, in: view) == true else { return }
                 try? await Task.sleep(nanoseconds: 16_666_667)
             }
         }
     }
 
-    private func step(seconds: Float, in view: ARView) -> Bool {
-        guard view.session.currentFrame?.camera.trackingState == .normal else { return true }
-        guard let destination else { return false }
+    private func update(seconds: Float, in view: ARView) -> Bool {
+        let tracking = view.session.currentFrame?.camera.trackingState == .normal
+        if tracking, let destination { step(toward: destination, seconds: min(seconds, 0.05)) }
+        let walking = tracking && destination != nil && walk?.parent === body
+        let recovering = ground?.update(
+            position: body.position,
+            orientation: body.orientation,
+            walkTime: walking ? playback?.time : nil,
+            seconds: seconds
+        ) ?? false
+        if destination != nil || recovering { return true }
+        motion = nil
+        return false
+    }
+
+    private func step(toward destination: SIMD3<Float>, seconds: Float) {
         let offset = destination - body.position
         let distance = simd_length(offset)
+        if distance > 0.001 {
+            let heading = atan2(offset.x, offset.z)
+            let difference = atan2(sin(heading - yaw), cos(heading - yaw))
+            let turn = min(max(difference, -6 * seconds), 6 * seconds)
+            yaw += turn
+            body.orientation = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+            // Finish most of the turn before taking a short step or reversing.
+            guard abs(difference - turn) <= 0.25 else { return }
+        }
         let travel = seconds * 0.45
         if distance <= max(travel, 0.001) {
             body.position = destination
             self.destination = nil
-            motion = nil
             show(idle)
-            return false
+            return
         }
 
-        let heading = atan2(offset.x, offset.z)
-        let difference = atan2(sin(heading - yaw), cos(heading - yaw))
-        yaw += min(max(difference, -6 * seconds), 6 * seconds)
-        body.orientation = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
         body.position += offset * (travel / distance)
-        return true
     }
 
     private func show(_ model: Entity?) {
