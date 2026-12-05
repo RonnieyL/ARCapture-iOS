@@ -4,6 +4,7 @@ import simd
 
 enum GroundSurface: String, CaseIterable, Hashable {
     case off = "Off"
+    case auto = "Auto"
     case grass = "Grass"
     case carpet = "Carpet"
 }
@@ -17,11 +18,7 @@ final class GroundInteraction {
         let height: Float
         var bend = SIMD2<Float>.zero
         var compression: Float = 0
-    }
-
-    private struct Paw {
-        let offset: SIMD2<Float>
-        let liftPhase: Float
+        var clearanceScale: Float = 1
     }
 
     private static let radius: Float = 0.17
@@ -29,12 +26,22 @@ final class GroundInteraction {
     private static let contactRate: Float = 20
     private static let settleThreshold: Float = 0.002
     private static let up = SIMD3<Float>(0, 1, 0)
-    // Lower-leg skin samples from CharacterWalk, in fox-local X/Z and fractions of a cycle.
-    private static let paws: [Paw] = [
-        Paw(offset: [0.055, 0.09], liftPhase: 0.5),
-        Paw(offset: [-0.055, 0.09], liftPhase: 0),
-        Paw(offset: [0.060, -0.13], liftPhase: 0.75),
-        Paw(offset: [-0.060, -0.13], liftPhase: 0.25)
+    private static let pawRadius: Float = 0.032
+    private static let pawHalfLength: Float = 0.013
+    private static let idlePaws: [SIMD2<Float>] = [
+        [0.0546, 0.1004], [-0.0546, 0.1004], [0.05985, -0.10939], [-0.05985, -0.10939]
+    ]
+    // Sole center Z and lowest Y in millimeters, sampled from 24 frames at 30 Hz.
+    // Right paws use the corresponding left cycle shifted by 12 frames.
+    private static let frontWalk: [SIMD2<Float>] = [
+        [94,-1], [89,-1], [84,-2], [89,-4], [85,-4], [81,-4], [77,-4], [73,-4],
+        [69,-3], [69,0], [73,2], [73,7], [70,7], [83,5], [96,3], [104,2],
+        [108,0], [118,-3], [118,-2], [109,-3], [95,-4], [115,-3], [111,-4], [97,-2]
+    ]
+    private static let hindWalk: [SIMD2<Float>] = [
+        [-92,-2], [-111,-3], [-115,-4], [-110,-3], [-109,-2], [-114,-2], [-117,-2], [-121,-2],
+        [-126,-2], [-121,-4], [-125,-4], [-129,-4], [-133,-4], [-137,-4], [-141,-3], [-141,0],
+        [-137,3], [-137,7], [-130,7], [-127,6], [-115,3], [-106,2], [-102,0], [-93,-3]
     ]
 
     private var blades: [Blade] = []
@@ -42,21 +49,22 @@ final class GroundInteraction {
     let root = Entity()
     private var contactPoints = [SIMD2<Float>](repeating: .zero, count: 4)
     private var contactWeights = [Float](repeating: 0, count: 4)
+    private var forward = SIMD2<Float>(0, 1)
     private var recovering = false
     private var hadNearbyPaws = false
 
-    init?(surface: GroundSurface) {
-        switch surface {
-        case .off: return nil
-        case .grass: if !makeGrass() { return nil }
+    init?(material: SurfaceMaterial) {
+        switch material {
+        case .unknown, .wood, .concrete, .tile: return nil
+        case .grass: if !makeGrass(preset: material) { return nil }
         case .carpet:
-            guard let carpet = try? Carpet() else { return nil }
+            guard let carpet = try? Carpet(preset: material) else { return nil }
             self.carpet = carpet
             root.addChild(carpet.entity)
         }
     }
 
-    private func makeGrass() -> Bool {
+    private func makeGrass(preset: SurfaceMaterial) -> Bool {
         var descriptor = MeshDescriptor(name: "Grass blade")
         descriptor.positions = MeshBuffers.Positions([
             [-0.019, 0, 0], [0.019, 0, 0],
@@ -69,7 +77,8 @@ final class GroundInteraction {
             let tint = CGFloat(index) * 0.035
             var material = PhysicallyBasedMaterial()
             material.baseColor = .init(tint: UIColor(red: 0.17 + tint, green: 0.36 + tint, blue: 0.13 + tint * 0.55, alpha: 1))
-            material.roughness = 0.9
+            material.roughness = .init(floatLiteral: preset.roughness ?? 0.90)
+            material.metallic = .init(floatLiteral: preset.metallic)
             material.faceCulling = .none
             return material
         }
@@ -99,22 +108,28 @@ final class GroundInteraction {
 
     /// Returns true until the surface settles under the current paw contacts.
     func update(position: SIMD3<Float>, orientation: simd_quatf, walkTime: Double?, seconds: Float) -> Bool {
-        let touchingPatch = max(abs(position.x), abs(position.z)) < 1.02
+        let touchingPatch = max(abs(position.x), abs(position.z)) < 1.08
         guard touchingPatch || hadNearbyPaws || recovering else { return false }
         hadNearbyPaws = touchingPatch
         if touchingPatch {
-            for (index, paw) in Self.paws.enumerated() {
-                var stride: Float = 0
+            let axis = orientation.act(SIMD3<Float>(0, 0, 1))
+            forward = [axis.x, axis.z]
+            for (index, paw) in Self.idlePaws.enumerated() {
+                var z = paw.y
                 var weight: Float = 1
-                if let walkTime {
-                    let phase = (Float(walkTime / 0.8) - paw.liftPhase) * 2 * .pi
-                    let lift = max(0, cos(phase))
-                    stride = 0.022 * sin(phase)
-                    weight -= lift * lift
+                if let walkTime, walkTime.isFinite {
+                    let frame = Float(max(0, walkTime).truncatingRemainder(dividingBy: 0.8) * 30)
+                    let samples = index < 2 ? Self.frontWalk : Self.hindWalk
+                    let lower = Int(frame)
+                    let sample = (lower + (index.isMultiple(of: 2) ? 0 : 12)) % samples.count
+                    let a = samples[sample]
+                    let b = samples[(sample + 1) % samples.count]
+                    let sole = a + (b - a) * (frame - Float(lower))
+                    z = sole.x * 0.001
+                    weight = 1 - min(1, max(0, (sole.y - 1) / 6))
                 }
-                let local = SIMD3<Float>(paw.offset.x, 0, paw.offset.y + stride)
-                let point = position + orientation.act(local)
-                contactPoints[index] = [point.x, point.z]
+                contactPoints[index] = SIMD2<Float>(position.x, position.z) + forward * z
+                    + SIMD2<Float>(forward.y, -forward.x) * paw.x
                 contactWeights[index] = weight
             }
         }
@@ -131,9 +146,8 @@ final class GroundInteraction {
         recovering = false
         for index in blades.indices {
             var blade = blades[index]
-            let (influence, away) = touchingPatch ? contact(at: blade.root) : (0, .zero)
+            let (influence, away, clearance) = touchingPatch ? contact(at: blade.root) : (0, .zero, Float.infinity)
             let targetBend = away * influence
-            guard blade.compression != influence || blade.bend != targetBend else { continue }
             let alpha = influence > blade.compression ? contactAlpha : recovery
             blade.bend += (targetBend - blade.bend) * alpha
             blade.compression += (influence - blade.compression) * alpha
@@ -145,32 +159,46 @@ final class GroundInteraction {
                 recovering = true
             }
             let bendLength = simd_length(blade.bend)
+            let angle = 0.95 * bendLength
+            // Shorten the entire blade to keep its projected envelope out of the paw.
+            let reach = 0.028 + 0.115 * blade.height * sin(angle)
+            let scale = min(1, max(0, (clearance - 0.010) / reach))
+            guard blade.bend != blades[index].bend || blade.compression != blades[index].compression ||
+                scale != blade.clearanceScale else { continue }
             let rotation = bendLength > 0.0001
-                ? simd_quatf(angle: 0.95 * bendLength, axis: SIMD3<Float>(blade.bend.y, 0, -blade.bend.x) / bendLength)
+                ? simd_quatf(angle: angle, axis: SIMD3<Float>(blade.bend.y, 0, -blade.bend.x) / bendLength)
                 : simd_quatf(angle: 0, axis: Self.up)
             blade.entity.orientation = rotation * blade.rest
-            blade.entity.scale.y = blade.height * (1 - 0.20 * blade.compression)
+            blade.entity.isEnabled = scale > 0
+            let visibleScale = max(0.001, scale)
+            blade.entity.scale = [visibleScale, visibleScale * blade.height * (1 - 0.20 * blade.compression), visibleScale]
+            blade.clearanceScale = scale
             blades[index] = blade
         }
         return recovering
     }
 
-    private func contact(at point: SIMD2<Float>) -> (strength: Float, away: SIMD2<Float>) {
+    private func contact(at point: SIMD2<Float>) -> (strength: Float, away: SIMD2<Float>, clearance: Float) {
         var strength: Float = 0
         var away = SIMD2<Float>.zero
+        var clearance = Float.infinity
         for paw in contactPoints.indices {
             let offset = point - contactPoints[paw]
-            let distanceSquared = simd_length_squared(offset)
-            guard distanceSquared < Self.radius * Self.radius else { continue }
+            let span = min(Self.pawHalfLength, max(-Self.pawHalfLength, simd_dot(offset, forward)))
+            let nearest = offset - forward * span
+            let distanceSquared = simd_length_squared(nearest)
+            let limit = Self.radius + Self.pawRadius
+            guard distanceSquared < limit * limit else { continue }
             let distance = sqrt(distanceSquared)
-            let falloff = 1 - distance / Self.radius
+            clearance = min(clearance, distance - Self.pawRadius)
+            let falloff = max(0, 1 - max(0, distance - Self.pawRadius) / Self.radius)
             let influence = falloff * falloff * contactWeights[paw]
             if influence > strength {
                 strength = influence
-                away = offset / max(distance, 0.001)
+                away = nearest / max(distance, 0.001)
             }
         }
-        return (strength, away)
+        return (strength, away, clearance)
     }
 
     @MainActor
@@ -188,7 +216,7 @@ final class GroundInteraction {
         private var normals: [SIMD3<Float>]
         private var elapsed: Float = 0
 
-        init() throws {
+        init(preset: SurfaceMaterial) throws {
             let side = Self.side
             var positions: [SIMD3<Float>] = []
             var triangles: [UInt32] = []
@@ -216,7 +244,8 @@ final class GroundInteraction {
             let mesh = try MeshResource.generate(from: contents)
             var material = PhysicallyBasedMaterial()
             material.baseColor = .init(tint: UIColor(red: 0.52, green: 0.16, blue: 0.14, alpha: 1))
-            material.roughness = 0.95
+            material.roughness = .init(floatLiteral: preset.roughness ?? 0.95)
+            material.metallic = .init(floatLiteral: preset.metallic)
             entity = ModelEntity(mesh: mesh, materials: [material])
             self.mesh = mesh
             self.part = part

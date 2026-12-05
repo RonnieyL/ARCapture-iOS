@@ -8,9 +8,14 @@ import simd
 final class CharacterInteraction: ObservableObject {
     @Published private(set) var isPlaced = false
     @Published var surface: GroundSurface = .off
+    @Published private(set) var surfaceDetection: SurfaceDetection?
 
     private var anchor: AnchorEntity?
     private var ground: GroundInteraction?
+    private var groundMaterial: SurfaceMaterial?
+    private var classificationRevision = 0
+    private var classifying = false
+    private var classificationPending = false
     private let body = Entity()
     private var idle: Entity?
     private var walk: Entity?
@@ -74,6 +79,8 @@ final class CharacterInteraction: ObservableObject {
         if let anchor { anchor.scene?.removeAnchor(anchor) }
         anchor = nil
         ground = nil
+        groundMaterial = nil
+        invalidateClassification()
         surface = .off
         idle = nil
         walk = nil
@@ -85,18 +92,77 @@ final class CharacterInteraction: ObservableObject {
 
     private func move(to position: SIMD3<Float>, in view: ARView) {
         guard simd_distance(body.position, position) > 0.01 else { return }
+        if surface == .auto { invalidateClassification() }
         if destination == nil, let walk, animationOwner(in: walk) != nil { show(walk) }
         destination = position
         startUpdates(in: view)
     }
 
     func refreshSurface(in view: ARView) {
+        invalidateClassification()
+        switch surface {
+        case .off: setGround(.unknown, center: .zero, in: view)
+        case .grass: setGround(.grass, center: .zero, in: view)
+        case .carpet: setGround(.carpet, center: .zero, in: view)
+        case .auto:
+            setGround(.unknown, center: .zero, in: view)
+            classifyGround(in: view)
+        }
+    }
+
+    private func setGround(_ material: SurfaceMaterial, center: SIMD3<Float>, in view: ARView) {
+        if let ground, groundMaterial == material, simd_distance(ground.root.position, center) <= 0.60 { return }
         ground?.root.removeFromParent()
         ground = nil
-        guard let anchor, surface != .off, let patch = GroundInteraction(surface: surface) else { return }
+        groundMaterial = nil
+        guard let anchor, material == .grass || material == .carpet,
+              let patch = GroundInteraction(material: material) else { return }
+        patch.root.position = center
         anchor.addChild(patch.root)
         ground = patch
+        groundMaterial = material
         startUpdates(in: view)
+    }
+
+    private func invalidateClassification() {
+        classificationRevision &+= 1
+        classificationPending = false
+        surfaceDetection = nil
+    }
+
+    private func classifyGround(in view: ARView) {
+        guard surface == .auto, isPlaced, destination == nil else { return }
+        if classifying {
+            classificationPending = true
+            return
+        }
+        classificationPending = false
+        let center = body.position
+        let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+        guard let frame = view.session.currentFrame, frame.camera.trackingState == .normal,
+              let image = SurfaceClassifier.crop(
+                  frame: frame, point: origin + center,
+                  orientation: orientation == .unknown ? .portrait : orientation,
+                  viewport: view.bounds.size
+              ) else {
+            surfaceDetection = .unknown
+            setGround(.unknown, center: center, in: view)
+            return
+        }
+        classifying = true
+        let revision = classificationRevision
+        Task { [weak self, weak view] in
+            let detection = await SurfaceClassifier.classify(image)
+            guard let self else { return }
+            self.classifying = false
+            guard let view else { return }
+            if revision == self.classificationRevision, self.surface == .auto, self.isPlaced, self.destination == nil {
+                let current = view.session.currentFrame?.camera.trackingState == .normal ? detection : .unknown
+                self.surfaceDetection = current
+                self.setGround(current.material, center: center, in: view)
+            }
+            if self.classificationPending { self.classifyGround(in: view) }
+        }
     }
 
     private func startUpdates(in view: ARView) {
@@ -115,14 +181,19 @@ final class CharacterInteraction: ObservableObject {
 
     private func update(seconds: Float, in view: ARView) -> Bool {
         let tracking = view.session.currentFrame?.camera.trackingState == .normal
-        if tracking, let destination { step(toward: destination, seconds: min(seconds, 0.05)) }
+        if tracking, let destination {
+            step(toward: destination, seconds: min(seconds, 0.05))
+            if self.destination == nil, surface == .auto { classifyGround(in: view) }
+        }
         let walking = tracking && destination != nil && walk?.parent === body
-        let recovering = ground?.update(
-            position: body.position,
-            orientation: body.orientation,
-            walkTime: walking ? playback?.time : nil,
-            seconds: seconds
-        ) ?? false
+        let recovering = ground.map {
+            $0.update(
+                position: body.position - $0.root.position,
+                orientation: body.orientation,
+                walkTime: walking ? playback?.time : nil,
+                seconds: seconds
+            )
+        } ?? false
         if destination != nil || recovering { return true }
         motion = nil
         return false

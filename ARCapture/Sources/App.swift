@@ -166,6 +166,10 @@ struct RootView: View {
                                     .pickerStyle(.segmented)
                                     .padding(6)
                                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                                    if character.surface == .auto, let detection = character.surfaceDetection {
+                                        let confidence = detection.confidence.map { " · \(Int(($0 * 100).rounded()))%" } ?? ""
+                                        Hint(text: detection.material.rawValue + confidence)
+                                    }
                                 }
                             case .files: EmptyView()
                             }
