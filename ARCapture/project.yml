@@ -15,7 +15,11 @@ targets:
     type: application
     platform: iOS
     sources:
-      - Sources
+      - path: Sources
+        excludes:
+          - CharacterAssets
+      - path: Sources/CharacterAssets
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ronnieyl.arcapture

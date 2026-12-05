@@ -9,9 +9,9 @@ import simd
 func opt(_ v: Any?) -> Any { v ?? NSNull() }
 
 enum Mode: Int, CaseIterable {
-    case scan, light, record
-    var title: String { ["Scan", "Light", "Record"][rawValue] }
-    var icon: String { ["cube.transparent", "sun.max", "record.circle"][rawValue] }
+    case scan, light, record, interact
+    var title: String { ["Scan", "Light", "Record", "Interact"][rawValue] }
+    var icon: String { ["cube.transparent", "sun.max", "record.circle", "pawprint"][rawValue] }
 }
 
 struct Dot: Identifiable {
@@ -123,7 +123,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
                 c.sceneReconstruction = .meshWithClassification
             }
-        case .light:
+        case .light, .interact:
             c.planeDetection = [.horizontal]
         case .record:
             if ARWorldTrackingConfiguration.supportsFrameSemantics([.sceneDepth, .personSegmentationWithDepth]) {
@@ -243,6 +243,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         case .scan: scanFrame(frame)
         case .light: lightFrame(frame)
         case .record: recordFrame(frame)
+        case .interact: break
         }
 
         if frame.timestamp - lastPublish > 1.0 / 15.0 {

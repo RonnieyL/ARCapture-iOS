@@ -66,14 +66,15 @@ func deliveryBox(in s: CGSize) -> CGSize {
                                              : CGSize(width: s.height * 9 / 16, height: s.height)
 }
 
-/// Bottom-bar tabs. UI only: scan/light/record map to an AR `Mode`; Files has none, so the AR session keeps its last mode.
+/// Files has no capture mode, so the AR session keeps its last configuration.
 enum AppTab: CaseIterable, Hashable {
-    case scan, light, record, files
+    case scan, light, record, interact, files
     var mode: Mode? {
         switch self {
         case .scan: return .scan
         case .light: return .light
         case .record: return .record
+        case .interact: return .interact
         case .files: return nil
         }
     }
@@ -81,10 +82,12 @@ enum AppTab: CaseIterable, Hashable {
     var icon: String { mode?.icon ?? "folder" }
 }
 
+@MainActor
 struct RootView: View {
     @ObservedObject var ar = ARManager.shared
     @State private var tab: AppTab = .scan
     @State private var pinchBase: CGFloat? = nil
+    @StateObject private var character = CharacterInteraction()
 
     private var busy: Bool { ar.live.scanning || ar.live.probeActive || ar.live.recording }
 
@@ -98,6 +101,17 @@ struct RootView: View {
                 ARViewContainer(arView: ar.arView, zoom: rec ? ar.zoom : 1, imageAspect: rec ? ar.live.portraitAspect : nil)
                     .frame(width: box.width, height: box.height)
                     .overlay { Rectangle().stroke(Color.white.opacity(rec ? 0.35 : 0), lineWidth: 1) }
+                    .overlay {
+                        if tab == .interact {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture { point in
+                                    if let message = character.tap(point, in: ar.arView) {
+                                        ar.showToast(message)
+                                    }
+                                }
+                        }
+                    }
                     .position(x: g.size.width / 2, y: g.size.height / 2)
                     .onAppear { ar.setViewport(g.size) }
                     .onChange(of: g.size) { _, s in ar.setViewport(s) }
@@ -141,6 +155,8 @@ struct RootView: View {
                             case .scan: ScanPanel()
                             case .light: LightPanel()
                             case .record: RecordPanel()
+                            case .interact:
+                                Hint(text: character.isPlaced ? "Tap the ground to move the fox" : "Tap the ground to place the fox")
                             case .files: EmptyView()
                             }
                         }
@@ -155,7 +171,8 @@ struct RootView: View {
             .animation(.easeOut(duration: 0.2), value: ar.toast)
         }
         .onAppear { ar.start() }
-        .onChange(of: tab) { _, t in
+        .onChange(of: tab) { previous, t in
+            if previous == .interact { character.clear() }
             if let m = t.mode { ar.setMode(m) }
         }
     }
