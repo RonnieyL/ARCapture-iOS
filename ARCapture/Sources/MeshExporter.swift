@@ -98,4 +98,21 @@ enum MeshExporter {
         try classes.write(to: dir.appendingPathComponent("mesh_classes.u8"))
         return (nv, nf)
     }
+
+    /// World-space triangles (three vertices per face) and per-face classes, for raycasts and labels.
+    static func worldTriangles(_ anchors: [ARMeshAnchor]) -> (tris: [simd_float3], classes: [UInt8]) {
+        var tris: [simd_float3] = []
+        var classes: [UInt8] = []
+        for a in anchors {
+            let g = a.geometry
+            for f in 0..<g.faces.count {
+                let (i0, i1, i2) = faceIndices(g, f)
+                tris.append(world(a.transform, vertex(g, i0)))
+                tris.append(world(a.transform, vertex(g, i1)))
+                tris.append(world(a.transform, vertex(g, i2)))
+                classes.append(UInt8(truncatingIfNeeded: faceClass(g, f)))
+            }
+        }
+        return (tris, classes)
+    }
 }
