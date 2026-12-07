@@ -75,6 +75,9 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var characterPlaced = false
     @Published private(set) var probeLightingActive = false
     @Published private(set) var probeHDRProcessing = false
+    /// Set when a scan has been written / a probe has finished (and its HDR was attempted). The Character tab steps on these.
+    @Published private(set) var lastSavedScan: URL? = nil
+    @Published private(set) var lastProbeFinished: URL? = nil
 
     // probe settings (main thread)
     @Published var evs: [Double] = [0, -3, -6]
@@ -100,17 +103,15 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     private var epoch = UUID().uuidString
     private var alignedScan: String? = nil
     private var relocalizing = false
-    private var characterAnchor: AnchorEntity?
-    private var probeLightEntity: Entity?
-    private var probeLightAnchor: AnchorEntity?
     private var replayKitRecording = false
     private var compositeOutputURL: URL?
 
     override init() {
         arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
         super.init()
-        arView.renderOptions = [.disableMotionBlur, .disableDepthOfField, .disableCameraGrain, .disableHDR]
+        applyRenderOptions()
         arView.environment.sceneUnderstanding.options.insert(.occlusion)
+        renderer.install(on: arView)
         arView.session.delegate = self
         arView.session.delegateQueue = frameQueue
         UIApplication.shared.isIdleTimerDisabled = true
@@ -140,12 +141,20 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             c.planeDetection = [.horizontal]
         case .record:
             c.planeDetection = [.horizontal]
-            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+                c.sceneReconstruction = .meshWithClassification
+            } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
                 c.sceneReconstruction = .mesh
             }
             if ARWorldTrackingConfiguration.supportsFrameSemantics([.sceneDepth, .personSegmentationWithDepth]) {
                 c.frameSemantics.insert(.personSegmentationWithDepth)
             }
+        }
+        // Steadier depth for hiding the character behind real things (the raw one flickers at edges). Only added
+        // if the device supports it together with everything already asked for.
+        let withSmoothed = c.frameSemantics.union(.smoothedSceneDepth)
+        if c.frameSemantics.contains(.sceneDepth), ARWorldTrackingConfiguration.supportsFrameSemantics(withSmoothed) {
+            c.frameSemantics = withSmoothed
         }
         c.initialWorldMap = map
         return c
@@ -160,10 +169,19 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     func setMode(_ m: Mode) {
         guard m != mode else { return }
         mode = m
-        if m != .record { clearCharacter() }
+        if m != .record { clearCharacter(); clearLightRig(); showLabels = false }
         if m != .light { clearProbeVisuals() }   // the probe marker and floor disc belong to the Light tab only
         arView.session.run(makeConfig(m))   // no reset: keeps the same world frame
+        applyRenderOptions()
         applyDebug()
+    }
+
+    /// Record renders the CG like the camera does (motion blur, sensor grain, grounding shadows, people in front);
+    /// Scan and Light keep the view plain.
+    private func applyRenderOptions() {
+        var o: ARView.RenderOptions = [.disableDepthOfField, .disableHDR]
+        if mode != .record { o.formUnion([.disableMotionBlur, .disableCameraGrain, .disableGroundingShadows, .disablePersonOcclusion]) }
+        arView.renderOptions = o
     }
 
     private func applyDebug() {
@@ -190,34 +208,44 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
-    /// Places a lightweight placeholder character at the horizontal surface under the tap.
+    /// Places the character on the horizontal surface under the tap, facing the camera.
     func placeCharacter(at point: CGPoint) {
         guard mode == .record, characterPlacementActive, !live.recording else { return }
         guard let hit = arView.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first else {
             showToast("Point at a visible ground surface and try again")
             return
         }
-
-        clearCharacter()
-        let position = hit.worldTransform.columns.3
-        let anchor = AnchorEntity(world: hit.worldTransform)
-        let character = Self.makePlaceholderCharacter()
-        if #available(iOS 18.0, *), probeLightingActive, let probeLightEntity {
-            character.components.set(ImageBasedLightReceiverComponent(imageBasedLight: probeLightEntity))
-        }
+        let p = hit.worldTransform.columns.3
+        var yaw: Float = 0
         if let camera = arView.session.currentFrame?.camera.transform.columns.3 {
-            let dx = camera.x - position.x
-            let dz = camera.z - position.z
-            if abs(dx) + abs(dz) > 0.001 {
-                character.orientation = simd_quatf(angle: atan2(-dx, -dz), axis: simd_float3(0, 1, 0))
-            }
+            let dx = camera.x - p.x, dz = camera.z - p.z
+            if abs(dx) + abs(dz) > 0.001 { yaw = atan2(dx, dz) }
         }
-        anchor.addChild(character)
-        arView.scene.addAnchor(anchor)
-        characterAnchor = anchor
+        characterPosition = simd_float3(p.x, p.y, p.z)
+        characterYaw = yaw
+        if renderCharacter == nil { loadCharacter() }
+        pushPlacement()
         characterPlaced = true
         characterPlacementActive = false
-        showToast("Character placed · move it with Place Character")
+        if probeLightingActive {
+            applyLatestProbeLighting(quiet: true)   // re-pick the nearest probe for the new spot
+        } else {
+            showToast("Placed · tap the light button for probe lighting")
+        }
+    }
+
+    /// Places the character on the floor seen at a point of the view given as fractions of its size (development aid).
+    func placeCharacter(atFraction f: CGPoint) {
+        let b = arView.bounds
+        characterPlacementActive = true
+        placeCharacter(at: CGPoint(x: b.width * f.x, y: b.height * f.y))
+        characterPlacementActive = false
+    }
+
+    /// Places the character on the floor seen in the lower middle of the view (development aid).
+    func placeCharacterAtCenter() {
+        let b = arView.bounds
+        placeCharacter(at: CGPoint(x: b.midX, y: b.height * 0.66))
     }
 
     func removeCharacter() {
@@ -225,112 +253,397 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         showToast("Character removed")
     }
 
-    /// Loads the most recently captured probe HDRI in the active project and applies it to the character.
-    /// ProbeHDRIProcessor creates the HDRI on-device when a Light probe finishes.
-    func applyLatestProbeLighting() {
-        guard #available(iOS 18.0, *) else {
-            showToast("Probe HDR lighting needs iOS 18; ARKit lighting is active")
+    // MARK: - Character + probe lighting (ProbeRenderer)
+
+    /// Draws the character, its shadows and its floor reflection over the camera frame, lit by a probe.
+    let renderer = ProbeRenderer()
+    private var renderCharacter: RenderCharacter?
+    private var characterPosition: simd_float3?
+    private var characterYaw: Float = 0
+    private var rigLabels: [WorldLabel] = []
+    /// Live camera exposure (duration x ISO), smoothed on the frame queue and pushed here (main).
+    private var liveExposureProduct: Double = 0
+    private var probeExposureProduct: Double = 0
+    private var smoothedExposure: Double = 0     // frame queue
+    private var lastExposurePush: Double = 0     // frame queue
+    /// Frame queue: where the real floor is sampled to match brightness (the character's feet) and its size.
+    private var floorTarget: (center: simd_float3, scale: Float)?
+    /// Frame queue: luminance of the floor as the probe saw it (probe units); 0 = unknown.
+    private var probeFloorLuma: Double = 0
+    private var smoothedFloorScale: Double = 0   // frame queue
+    private var lastFloorSample: Double = 0      // frame queue
+    /// Main: exposure scale measured from the floor (0 = none yet).
+    private var floorExposureScale: Double = 0
+    /// True while the camera's exposure and white balance are held for the character (frame queue + main).
+    private var characterExposureLocked = false
+    /// ioQueue only.
+    private var scanModelCache: (name: String, model: SceneModel)?
+    private var labelTimer: Timer?
+
+    @Published var characterKind: CharacterKind = .tunto { didSet { if characterKind != oldValue { loadCharacter() } } }
+    @Published var characterScale: Double = 1 { didSet { pushPlacement() } }
+    @Published var lightTrimEV: Double = 0 { didSet { pushRendererSettings() } }
+    @Published var shadowStrength: Double = 1 { didSet { pushRendererSettings() } }
+    /// Above 1 the contact shadow is deepened beyond what the sphere model predicts (real contact shadows are
+    /// deeper than a coarse model of the body and floor gives).
+    @Published var contactStrength: Double = 1.0 { didSet { pushRendererSettings() } }
+    @Published var reflectionStrength: Double = 1 { didSet { pushRendererSettings() } }
+    @Published var floorRoughness: Double = 0.5 { didSet { pushRendererSettings() } }
+    /// Sensor-like noise added to the character so it isn't cleaner than the footage.
+    @Published var grain: Double = 0.03 { didSet { pushRendererSettings() } }
+    /// Phone cameras render colours more vividly than their true reflectance; the character gets the same push.
+    @Published var vividness: Double = 1.12 { didSet { pushRendererSettings() } }
+    private var smoothedBlack: Double = 0   // frame queue
+    /// Main: the darkest level in the camera image (camera-linear). Lens flare and sensor offset keep real blacks
+    /// above zero, so the character's darkest parts are lifted to match.
+    private var cameraBlackLevel: Double = 0
+    /// 0 normal, 1 white clay (lighting only), 2 shadow ratio.
+    @Published var debugView: Int = 0 { didSet { pushRendererSettings() } }
+    /// Real things the LiDAR sees in front of the character (people, furniture) hide it.
+    @Published var hideBehindRealObjects = true { didSet { pushRendererSettings() } }
+    /// Keeps exposure and white balance fixed (white balance at the probe's) while probe lighting is on,
+    /// so the camera sees the room the way the probe did.
+    @Published var lockExposureForCharacter = true
+    /// Sets the character's brightness from the real floor next to it (the camera's view of the floor divided by
+    /// the probe's view of it) instead of from exposure metadata.
+    @Published var matchExposureToFloor = true { didSet { pushRendererSettings() } }
+    @Published private(set) var lightingSummary: String? = nil
+    @Published private(set) var lightingDebug = ""
+    @Published var showLabels = false { didSet { updateLabelTimer() } }
+    @Published private(set) var worldLabels: [WorldLabel] = []
+
+    /// Whether a USDZ sits in the active folder (offered as a character).
+    var characterFile: URL? {
+        let dir = store.activeURL
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        let pick: String? = names.contains("character.usdz") ? "character.usdz" : names.sorted().first { $0.lowercased().hasSuffix(".usdz") }
+        return pick.map { dir.appendingPathComponent($0) }
+    }
+
+    private func loadCharacter() {
+        var c: RenderCharacter?
+        switch characterKind {
+        case .tunto: c = CharacterLibrary.tunto()
+        case .balls: c = CharacterLibrary.balls()
+        case .bear: c = CharacterLibrary.bear()
+        case .file:
+            if let url = characterFile, let e = try? Entity.load(contentsOf: url) {
+                c = CharacterLibrary.fromEntity(e, name: url.lastPathComponent)
+            }
+            if c == nil { showToast("Couldn't read a USDZ in this folder: showing Tunto") }
+        }
+        let character = c ?? CharacterLibrary.tunto() ?? CharacterLibrary.bear()
+        renderCharacter = character
+        renderer.setCharacter(character)
+        pushPlacement()
+    }
+
+    private func pushPlacement() {
+        guard let p = characterPosition else {
+            renderer.setPlacement(nil)
+            frameQueue.async { self.floorTarget = nil; self.smoothedFloorScale = 0 }
             return
         }
-        let probes = store.items(.light).reversed()
-        guard let probeFolder = probes.first(where: {
-            FileManager.default.fileExists(atPath: $0.appendingPathComponent("probe_preview.png").path)
-                || FileManager.default.fileExists(atPath: $0.appendingPathComponent("frames.jsonl").path)
-        }) else {
-            showToast("No Light probe frames found in this project")
+        let s = Float(characterScale)
+        frameQueue.async { self.floorTarget = (p, s) }
+        let c = cos(characterYaw), sn = sin(characterYaw)
+        // translate x rotate about Y x uniform scale
+        let m = simd_float4x4(columns: (simd_float4(c * s, 0, -sn * s, 0),
+                                        simd_float4(0, s, 0, 0),
+                                        simd_float4(sn * s, 0, c * s, 0),
+                                        simd_float4(p.x, p.y, p.z, 1)))
+        renderer.setPlacement(m)
+    }
+
+    private func pushRendererSettings() {
+        // Probes without a recorded exposure can't be matched automatically: the trim still works.
+        let meta = liveExposureProduct > 0 && probeExposureProduct > 0 ? liveExposureProduct / probeExposureProduct : 1
+        var match = meta
+        let floorLow: Double = meta * 0.15, floorHigh: Double = meta * 6
+        if matchExposureToFloor, floorExposureScale > 0, floorExposureScale > floorLow, floorExposureScale < floorHigh {
+            match = floorExposureScale
+        }
+        let scale = Float(match * pow(2, lightTrimEV))
+        let shadow = Float(shadowStrength), contact = Float(contactStrength), refl = Float(reflectionStrength)
+        let rough = Float(floorRoughness), debug = Float(debugView), grainAmount = Float(grain)
+        let black = Float(min(cameraBlackLevel, 0.03)), vivid = Float(vividness)
+        let occlude = hideBehindRealObjects
+        renderer.update {
+            $0.exposureScale = scale
+            $0.shadowStrength = shadow
+            $0.contactStrength = contact
+            $0.reflection = refl
+            $0.floorRoughness = rough
+            $0.grain = grainAmount
+            $0.blackLevel = black
+            $0.saturation = vivid
+            $0.debugView = debug
+            $0.realOcclusion = occlude
+        }
+        let views = ["", " · CLAY VIEW", " · SHADOW VIEW", " · DEPTH VIEW"]
+        let exposureNote = String(format: " (meta %.2f, floor %.2f)", meta, floorExposureScale)
+        let viewNote: String = views[max(0, min(3, debugView))]
+        let text: String = renderer.statusText + exposureNote + viewNote
+        if text != lightingDebug { lightingDebug = text }
+    }
+
+    /// Frame queue, every frame in Record: track the camera's exposure so the CG brightens/darkens with the plate.
+    private func trackExposure(_ frame: ARFrame) {
+        let iso = Double(exposure.currentISO)
+        guard iso > 0, frame.camera.exposureDuration > 0 else { return }
+        let p = frame.camera.exposureDuration * iso
+        smoothedExposure = smoothedExposure > 0 ? smoothedExposure * 0.8 + p * 0.2 : p
+        if frame.timestamp - lastFloorSample > 0.3, let t = floorTarget, probeFloorLuma > 0 {
+            lastFloorSample = frame.timestamp
+            if let l = measureFloorLuminance(frame, center: t.center, scale: t.scale) {
+                let s = l / probeFloorLuma
+                smoothedFloorScale = smoothedFloorScale > 0 ? smoothedFloorScale * 0.7 + s * 0.3 : s
+            }
+        }
+        if frame.timestamp - lastBlackSample > 0.5, floorTarget != nil {
+            lastBlackSample = frame.timestamp
+            if let b = measureBlackLevel(frame) {
+                smoothedBlack = smoothedBlack > 0 ? smoothedBlack * 0.8 + b * 0.2 : b
+            }
+        }
+        if frame.timestamp - lastExposurePush > 0.1 {
+            lastExposurePush = frame.timestamp
+            let v = smoothedExposure
+            let fs = smoothedFloorScale
+            let bl = smoothedBlack
+            DispatchQueue.main.async {
+                self.liveExposureProduct = v
+                self.floorExposureScale = fs
+                self.cameraBlackLevel = bl
+                self.pushRendererSettings()
+            }
+        }
+    }
+
+    private var lastBlackSample: Double = 0   // frame queue
+
+    /// Frame queue. The camera image's black level: a low percentile of camera-linear luma over a coarse grid.
+    private func measureBlackLevel(_ frame: ARFrame) -> Double? {
+        let pb = frame.capturedImage
+        guard CVPixelBufferGetPlaneCount(pb) >= 1 else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return nil }
+        let w = CVPixelBufferGetWidthOfPlane(pb, 0), h = CVPixelBufferGetHeightOfPlane(pb, 0)
+        let row = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+        let yp = yBase.assumingMemoryBound(to: UInt8.self)
+        var values: [Double] = []
+        values.reserveCapacity(40 * 24)
+        for gy in 0..<24 {
+            let y: Int = (gy * 2 + 1) * h / 48
+            for gx in 0..<40 {
+                let x: Int = (gx * 2 + 1) * w / 80
+                let luma: Double = Double(yp[y * row + x]) / 255.0
+                values.append(pow(luma, 2.2))
+            }
+        }
+        values.sort()
+        return values[values.count / 50]
+    }
+
+    /// Frame queue. Camera-linear luminance of the real floor around the character: the median of rings of samples
+    /// from the raw camera image (the character and its shadow aren't in that image).
+    private func measureFloorLuminance(_ frame: ARFrame, center: simd_float3, scale: Float) -> Double? {
+        let pb = frame.capturedImage
+        guard CVPixelBufferGetPlaneCount(pb) >= 2 else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+              let cBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) else { return nil }
+        let w = CVPixelBufferGetWidthOfPlane(pb, 0), h = CVPixelBufferGetHeightOfPlane(pb, 0)
+        let yRow = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), cRow = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+        let yp = yBase.assumingMemoryBound(to: UInt8.self), cbcr = cBase.assumingMemoryBound(to: UInt8.self)
+        let size = CGSize(width: w, height: h)
+        let cam = frame.camera
+        let camPos = simd_float3(cam.transform.columns.3.x, cam.transform.columns.3.y, cam.transform.columns.3.z)
+        let fwd = -simd_float3(cam.transform.columns.2.x, cam.transform.columns.2.y, cam.transform.columns.2.z)
+        var samples: [Double] = []
+        for ring in 0..<3 {
+            let r: Float = (0.4 + 0.2 * Float(ring)) * max(scale, 0.5)
+            for k in 0..<20 {
+                let a: Float = Float(k) * (2 * Float.pi / 20) + Float(ring) * 0.15
+                let offset = simd_float3(cos(a) * r, 0, sin(a) * r)
+                let point: simd_float3 = center + offset
+                guard simd_dot(point - camPos, fwd) > 0.15 else { continue }
+                let pt = cam.projectPoint(point, orientation: .landscapeRight, viewportSize: size)
+                let x = Int(pt.x), y = Int(pt.y)
+                guard x >= 4, y >= 4, x < w - 4, y < h - 4 else { continue }
+                var sum = 0.0
+                for dy in [-3, 0, 3] {
+                    for dx in [-3, 0, 3] {
+                        let yi: Int = (y + dy) * yRow + x + dx
+                        let ci: Int = ((y + dy) / 2) * cRow + ((x + dx) / 2) * 2
+                        let luma: Double = Double(yp[yi]) / 255.0
+                        let cb: Double = Double(cbcr[ci]) / 255.0 - 0.5
+                        let cr: Double = Double(cbcr[ci + 1]) / 255.0 - 0.5
+                        var red: Double = luma + 1.402 * cr
+                        var green: Double = luma - 0.3441 * cb
+                        green -= 0.7141 * cr
+                        var blue: Double = luma + 1.772 * cb
+                        red = pow(max(0.0, min(1.0, red)), 2.2)
+                        green = pow(max(0.0, min(1.0, green)), 2.2)
+                        blue = pow(max(0.0, min(1.0, blue)), 2.2)
+                        sum += 0.2126 * red
+                        sum += 0.7152 * green
+                        sum += 0.0722 * blue
+                    }
+                }
+                samples.append(sum / 9)
+            }
+        }
+        guard samples.count >= 10 else { return nil }
+        samples.sort()
+        return samples[samples.count / 2]
+    }
+
+    private func focusPoint() -> simd_float3? {
+        if let p = characterPosition { return p + simd_float3(0, 0.3, 0) }
+        guard let t = arView.session.currentFrame?.camera.transform.columns.3 else { return nil }
+        return simd_float3(t.x, t.y, t.z)
+    }
+
+    /// Scan mesh this session is aligned to, else the live reconstruction. Call on FrameIO.ioQueue.
+    private func roomModel(scanDir: URL?, anchors: [ARMeshAnchor]) -> SceneModel? {
+        if let dir = scanDir {
+            if let c = scanModelCache, c.name == dir.path { return c.model }
+            if let m = SceneModel.load(scanDir: dir) { scanModelCache = (dir.path, m); return m }
+        }
+        return anchors.isEmpty ? nil : SceneModel.live(anchors)
+    }
+
+    private func alignedScanDir() -> URL? {
+        guard let name = alignedScan else { return nil }
+        return store.items(.scans).first { $0.lastPathComponent == name }
+    }
+
+    /// Lights the character from the probe nearest to it (or to the phone). The probe's light sources are placed
+    /// in the room by raycasting into the scan mesh; the rest of the panorama becomes soft fill light.
+    func applyLatestProbeLighting(quiet: Bool = false) {
+        guard !probeHDRProcessing else { return }
+        guard let focus = focusPoint() else { showToast("Wait for tracking, then try again"); return }
+        let probes = store.items(.light).compactMap(ProbeInfo.init)
+        guard !probes.isEmpty else {
+            lightingSummary = "No light probe in this folder yet"
+            showToast("No light probe in this folder yet")
             return
         }
-        let preview = probeFolder.appendingPathComponent("probe_preview.png")
-        if FileManager.default.fileExists(atPath: preview.path) {
-            loadProbeLighting(from: preview)
-        } else {
-            probeHDRProcessing = true
-            showToast("Preparing probe lighting from saved frames")
-            FrameIO.ioQueue.async {
-                do {
-                    try ProbeHDRIProcessor.generate(in: probeFolder)
-                    DispatchQueue.main.async {
-                        self.probeHDRProcessing = false
-                        self.loadProbeLighting(from: preview)
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        self.probeHDRProcessing = false
-                        self.showToast("Couldn’t build probe panorama: \(error.localizedDescription)")
-                    }
+        let ep = epoch, scan = alignedScan
+        let sameWorld = probes.filter { ($0.alignedScan != nil && $0.alignedScan == scan) || $0.epoch == ep }
+        let pool = sameWorld.isEmpty ? probes : sameWorld
+        let chosen = pool.min { simd_distance($0.center, focus) < simd_distance($1.center, focus) }!
+        let foreign = sameWorld.isEmpty
+        let anchors = arView.session.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
+        let scanDir = alignedScanDir()
+        probeHDRProcessing = true
+        if !quiet { showToast("Lighting from \(chosen.dir.lastPathComponent)…") }
+        FrameIO.ioQueue.async {
+            do {
+                let model = self.roomModel(scanDir: scanDir, anchors: anchors)
+                let lighting = try ProbeLighting.build(probe: chosen, model: model)
+                DispatchQueue.main.async {
+                    self.probeHDRProcessing = false
+                    self.install(lighting, foreign: foreign, noMesh: model == nil, quiet: quiet)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.probeHDRProcessing = false
+                    self.lightingSummary = "Probe lighting failed: \(error.localizedDescription)"
+                    self.showToast("Probe lighting failed: \(error.localizedDescription)")
                 }
             }
         }
     }
 
-    private func loadProbeLighting(from url: URL) {
-        guard #available(iOS 18.0, *) else { return }
-        Task { @MainActor in
-            do {
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-                    self.showToast("Couldn’t read generated probe_preview.png")
-                    return
-                }
-                let environment = try await EnvironmentResource(equirectangular: image, withName: UUID().uuidString)
-                let light = Entity()
-                light.components.set(ImageBasedLightComponent(source: .single(environment), intensityExponent: 0))
-                let anchor = AnchorEntity(world: .zero)
-                anchor.addChild(light)
-                if let old = self.probeLightAnchor { self.arView.scene.removeAnchor(old) }
-                self.arView.scene.addAnchor(anchor)
-                self.probeLightEntity = light
-                self.probeLightAnchor = anchor
-                if let model = self.characterAnchor?.children.first {
-                    model.components.set(ImageBasedLightReceiverComponent(imageBasedLight: light))
-                }
-                self.probeLightingActive = true
-                self.showToast("Probe lighting applied")
-            } catch {
-                self.showToast("Couldn’t load probe panorama: \(error.localizedDescription)")
+    private func install(_ lighting: ProbeLighting, foreign: Bool, noMesh: Bool, quiet: Bool) {
+        renderer.setLighting(lighting)
+        probeExposureProduct = lighting.exposureProduct
+        var floorLuma: Double = 0
+        if let f = lighting.floorRadiance {
+            let l: Float = 0.2126 * f.x + 0.7152 * f.y + 0.0722 * f.z
+            floorLuma = Double(l)
+        }
+        frameQueue.async { self.probeFloorLuma = floorLuma; self.smoothedFloorScale = 0 }
+        if let r = lighting.floorRoughness { floorRoughness = Double(r) }
+        probeLightingActive = true
+        if lockExposureForCharacter {
+            let gains = lighting.wbGains
+            frameQueue.async {
+                self.exposure.lockCurrent(wbGains: gains)
+                self.characterExposureLocked = true
             }
         }
+        pushRendererSettings()
+        rigLabels = lighting.lights.filter { $0.distance != nil }.map { WorldLabel(text: $0.label, position: $0.position) }
+        var parts = ["\(lighting.name): \(lighting.summary)"]
+        if let r = lighting.floorRoughness { parts.append(String(format: "floor roughness %.2f", r)) }
+        if noMesh { parts.append("no room mesh: lights treated as distant") }
+        if foreign { parts.append("probe is from another session: tap Align so its lights line up") }
+        if lighting.exposureProduct <= 0 { parts.append("probe has no recorded exposure: set Overall by eye") }
+        lightingSummary = parts.joined(separator: "\n")
+        if foreign {
+            showToast("Probe is from another session: tap Align so its lights line up")
+        } else if !quiet {
+            showToast("Probe lighting applied")
+        }
+        if showLabels { refreshLabels() }
+    }
+
+    private func clearLightRig() {
+        renderer.setLighting(nil)
+        rigLabels = []
+        probeLightingActive = false
+        lightingSummary = nil
+        frameQueue.async {
+            if self.characterExposureLocked {
+                self.characterExposureLocked = false
+                self.exposure.unlock()
+            }
+        }
+    }
+
+    // MARK: - Room labels (scan classes + found lights), shown over the viewfinder
+
+    private func updateLabelTimer() {
+        labelTimer?.invalidate()
+        labelTimer = nil
+        guard showLabels else { worldLabels = []; return }
+        refreshLabels()
+        // With no aligned scan the labels come from the live mesh, which grows as you move: refresh it.
+        labelTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refreshLabels() }
+    }
+
+    private func refreshLabels() {
+        let anchors = arView.session.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
+        let scanDir = alignedScanDir()
+        FrameIO.ioQueue.async {
+            let labels = self.roomModel(scanDir: scanDir, anchors: anchors)?.labels() ?? []
+            DispatchQueue.main.async {
+                guard self.showLabels else { return }
+                self.worldLabels = labels + self.rigLabels
+            }
+        }
+    }
+
+    /// Where a world point shows in the viewfinder host (nil if behind the camera or off screen).
+    func screenPoint(_ p: simd_float3) -> CGPoint? {
+        guard let cam = arView.session.currentFrame?.camera.transform else { return nil }
+        let pos = simd_float3(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
+        let fwd = -simd_float3(cam.columns.2.x, cam.columns.2.y, cam.columns.2.z)
+        guard simd_dot(p - pos, fwd) > 0.1, let sp = arView.project(p), let host = arView.superview else { return nil }
+        let q = arView.convert(sp, to: host)
+        return host.bounds.insetBy(dx: -20, dy: -20).contains(q) ? q : nil
     }
 
     private func clearCharacter() {
-        if let characterAnchor { arView.scene.removeAnchor(characterAnchor) }
-        characterAnchor = nil
+        characterPosition = nil
+        renderer.setPlacement(nil)
         characterPlaced = false
         characterPlacementActive = false
-    }
-
-    /// Small matte teddy placeholder so the live placement path works before a production USDZ is added.
-    private static func makePlaceholderCharacter() -> Entity {
-        let root = Entity()
-        func plush(_ color: UIColor, metallic: Float = 1.0, roughness: Float = 0.04) -> PhysicallyBasedMaterial {
-            var material = PhysicallyBasedMaterial()
-            material.baseColor = .init(tint: color)
-            material.roughness = .init(floatLiteral: roughness)
-            material.metallic = .init(floatLiteral: metallic)
-            return material
-        }
-        let fur = plush(UIColor(red: 0.58, green: 0.34, blue: 0.17, alpha: 1))
-        let muzzle = plush(UIColor(red: 0.82, green: 0.65, blue: 0.45, alpha: 1))
-        let dark = plush(UIColor(white: 0.045, alpha: 1))
-
-        func sphere(_ radius: Float, _ position: SIMD3<Float>, _ material: PhysicallyBasedMaterial, scale: SIMD3<Float> = SIMD3<Float>(repeating: 1)) {
-            let part = ModelEntity(mesh: .generateSphere(radius: radius), materials: [material])
-            part.position = position
-            part.scale = scale
-            root.addChild(part)
-        }
-        // A ~46 cm figure: round body, oversized head, ears, paws, muzzle and eyes.
-        sphere(0.14, SIMD3<Float>(0, 0.17, 0), fur, scale: SIMD3<Float>(0.88, 1.0, 0.72))
-        sphere(0.115, SIMD3<Float>(0, 0.35, 0), fur, scale: SIMD3<Float>(1.0, 0.94, 0.88))
-        for x in [Float(-0.083), 0.083] {
-            sphere(0.047, SIMD3<Float>(x, 0.435, 0), fur)
-            sphere(0.014, SIMD3<Float>(x * 0.55, 0.365, -0.099), dark)
-            sphere(0.060, SIMD3<Float>(x * 1.55, 0.19, 0), fur, scale: SIMD3<Float>(1.0, 0.78, 0.8))
-            sphere(0.068, SIMD3<Float>(x * 1.35, 0.055, -0.025), fur, scale: SIMD3<Float>(1.1, 0.65, 1.0))
-        }
-        sphere(0.050, SIMD3<Float>(0, 0.322, -0.086), muzzle, scale: SIMD3<Float>(1.0, 0.72, 0.72))
-        sphere(0.014, SIMD3<Float>(0, 0.34, -0.124), dark, scale: SIMD3<Float>(1.2, 0.8, 0.65))
-        return root
     }
 
     /// If the folder has a scan with a world map and this session isn't aligned to it, say so.
@@ -355,6 +668,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             self.epoch = UUID().uuidString
             self.alignedScan = nil
             self.relocalizing = true
+            self.sawRelocalizing = false
             self.pendingAlign = name
         }
         arView.scene.anchors.removeAll()
@@ -363,6 +677,18 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         showToast("Look around the scanned area to align")
     }
     private var pendingAlign: String? = nil
+    /// Frame queue: ARKit has reported "relocalizing" since the map was loaded.
+    private var sawRelocalizing = false
+
+    /// Gives up lining up with the saved scan and starts a fresh world frame (development aid).
+    func skipAlignment() {
+        frameQueue.async {
+            self.relocalizing = false
+            self.pendingAlign = nil
+        }
+        arView.session.run(makeConfig(mode), options: [.resetTracking, .removeExistingAnchors])
+        showToast("Not lined up with the scan: lights may be rotated")
+    }
 
     private func worldRef() -> [String: Any] {
         ["epoch": epoch, "aligned_scan": opt(alignedScan), "convention": "ARKit world: metres, +Y up (gravity); pose_c2w column-major; camera looks down -Z, +Y up, sensor landscape"]
@@ -388,7 +714,9 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         case .normal:
             shadow.tracking = "Tracking"
             shadow.trackingOK = true
-            if relocalizing, let name = pendingAlign {
+            // The first frames after loading a map can still report the old session's "normal" state: only count
+            // it as aligned once ARKit has actually been searching for the map.
+            if relocalizing, sawRelocalizing, let name = pendingAlign {
                 relocalizing = false
                 alignedScan = name
                 pendingAlign = nil
@@ -402,7 +730,9 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             case .excessiveMotion: shadow.tracking = "Slow down"
             case .insufficientFeatures: shadow.tracking = "Need more detail or light"
             case .initializing: shadow.tracking = "Initialising"
-            case .relocalizing: shadow.tracking = "Aligning to scan"
+            case .relocalizing:
+                shadow.tracking = "Aligning to scan"
+                sawRelocalizing = true
             @unknown default: shadow.tracking = "Limited"
             }
         }
@@ -416,7 +746,9 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         switch mode {
         case .scan: scanFrame(frame)
         case .light: lightFrame(frame)
-        case .record: recordFrame(frame)
+        case .record:
+            trackExposure(frame)
+            recordFrame(frame)
         }
 
         if frame.timestamp - lastPublish > 1.0 / 15.0 {
@@ -523,7 +855,10 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
                     self.frameQueue.async {
                         if self.epoch == ep { self.alignedScan = dir.lastPathComponent }
                     }
-                    DispatchQueue.main.async { self.store.revision += 1 }
+                    DispatchQueue.main.async {
+                        self.store.revision += 1
+                        self.lastSavedScan = dir
+                    }
                     self.showToast("Saved \(dir.lastPathComponent) · \(counts.1) faces")
                 }
             }
@@ -714,11 +1049,13 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
                             try ProbeHDRIProcessor.generate(in: probeFolder)
                             DispatchQueue.main.async {
                                 self.probeHDRProcessing = false
+                                self.lastProbeFinished = probeFolder
                                 self.showToast("Probe saved · HDR ready")
                             }
                         } catch {
                             DispatchQueue.main.async {
                                 self.probeHDRProcessing = false
+                                self.lastProbeFinished = probeFolder
                                 self.showToast("Probe saved; HDR merge failed: \(error.localizedDescription)")
                             }
                         }
@@ -938,7 +1275,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         let compositeURL = dir.appendingPathComponent("composite.mov")
         compositeOutputURL = compositeURL
         replayKitRecording = false
-        if lockExposureForTakes { frameQueue.async { self.exposure.lockCurrent() } }
+        if lockExposureForTakes { frameQueue.async { if !self.characterExposureLocked { self.exposure.lockCurrent() } } }
         // Audio goes to its own file (synced by host-clock timestamps in meta.json).
         do {
             let s = AVAudioSession.sharedInstance()
@@ -1042,7 +1379,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
                 "world": self.worldRef(),
                 "zoom": self.zoomMeta(),
             ]
-            if lockFlag { self.exposure.unlock() }
+            if lockFlag && !self.characterExposureLocked { self.exposure.unlock() }
             self.takeDir = nil
             self.writer = nil
             let finish = {

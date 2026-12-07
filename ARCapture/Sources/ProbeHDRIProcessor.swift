@@ -29,6 +29,21 @@ enum ProbeHDRIProcessor {
     /// Decodes our Radiance RGBE output directly because ImageIO on iOS doesn't
     /// provide a reliable CGImage decoder for .hdr files.
     static func loadHDRImage(at url: URL) -> CGImage? {
+        guard let hdr = loadHDRPixels(at: url) else { return nil }
+        return makeImage(width: hdr.width, height: hdr.height, rgba: hdr.rgba)
+    }
+
+    /// Width of a Radiance file without decoding it (0 if unreadable).
+    static func hdrWidth(at url: URL) -> Int {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return 0 }
+        defer { try? h.close() }
+        let head = h.readData(ofLength: 256)
+        guard let text = String(data: head, encoding: .isoLatin1), let r = text.range(of: "+X ") else { return 0 }
+        return Int(text[r.upperBound...].prefix { $0.isNumber }) ?? 0
+    }
+
+    /// Linear RGBA float pixels (alpha 1) of a Radiance RGBE file, top row first.
+    static func loadHDRPixels(at url: URL) -> (width: Int, height: Int, rgba: [Float])? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         let bytes = [UInt8](data)
         guard let separator = bytes.indices.dropLast().first(where: { bytes[$0] == 10 && bytes[$0 + 1] == 10 }) else { return nil }
@@ -78,6 +93,10 @@ enum ProbeHDRIProcessor {
                 cursor += width * 4
             }
         }
+        return (width, height, rgba)
+    }
+
+    private static func makeImage(width: Int, height: Int, rgba: [Float]) -> CGImage? {
         let pixelData = rgba.withUnsafeBufferPointer { Data(buffer: $0) }
         if let provider = CGDataProvider(data: pixelData as CFData),
            let colorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) {
@@ -116,7 +135,10 @@ enum ProbeHDRIProcessor {
         rgba[index * 4 + 2] = Float((Double(pixel[2]) + 0.5) * scale)
     }
 
-    static func generate(in probeFolder: URL, width: Int = 256) throws {
+    /// Panorama width the app renders with. Older probes (256 wide) are rebuilt on first use.
+    static let panoramaWidth = 512
+
+    static func generate(in probeFolder: URL, width: Int = ProbeHDRIProcessor.panoramaWidth) throws {
         let framesURL = probeFolder.appendingPathComponent("frames.jsonl")
         let lines = try String(contentsOf: framesURL, encoding: .utf8).split(whereSeparator: \.isNewline)
         var shots: [Shot] = []
@@ -139,11 +161,16 @@ enum ProbeHDRIProcessor {
         for group in grouped.values {
             try project(group.sorted { $0.ev > $1.ev }, folder: probeFolder, width: width, height: h, accum: &accum, weights: &weights)
         }
-        fillGaps(width: width, height: h, accum: &accum, weights: &weights)
+        fillGaps(width: width, height: h, accum: &accum, weights: &weights, iterations: 32)
         let out = encodeRadiance(width: width, height: h, accum: accum, weights: weights)
         try out.write(to: probeFolder.appendingPathComponent("probe.hdr"), options: .atomic)
         try writePreview(width: width, height: h, accum: accum, weights: weights,
                          to: probeFolder.appendingPathComponent("probe_preview.png"))
+
+        // Light sources and floor material, for the renderer and for offline use.
+        let analysis = SceneLightAnalysis.analyze(width: width, height: h, accum: accum, weights: weights)
+        let json = try JSONSerialization.data(withJSONObject: analysis.json, options: [.prettyPrinted, .sortedKeys])
+        try json.write(to: probeFolder.appendingPathComponent("scene_lighting.json"), options: .atomic)
     }
 
     private static func writePreview(width: Int, height: Int, accum: [Double], weights: [Double], to url: URL) throws {
@@ -177,7 +204,7 @@ enum ProbeHDRIProcessor {
         guard let reference = valid.first else { return }
         var images: [(Shot, Raster)] = []
         for shot in valid {
-            if let image = loadRaster(folder.appendingPathComponent(shot.image), maxWidth: 160) { images.append((shot, image)) }
+            if let image = loadRaster(folder.appendingPathComponent(shot.image), maxWidth: 256) { images.append((shot, image)) }
         }
         guard !images.isEmpty else { return }
         var scales = [Double](repeating: 1, count: images.count)
@@ -274,9 +301,9 @@ enum ProbeHDRIProcessor {
         return out
     }
 
-    private static func fillGaps(width: Int, height: Int, accum: inout [Double], weights: inout [Double]) {
+    private static func fillGaps(width: Int, height: Int, accum: inout [Double], weights: inout [Double], iterations: Int = 8) {
         // Propagate nearby covered pixels into holes (mainly the small nadir/zenith gaps).
-        for _ in 0..<8 {
+        for _ in 0..<iterations {
             var next = accum, nextWeights = weights
             var filled = 0
             for y in 0..<height {
@@ -333,7 +360,8 @@ enum ProbeHDRIProcessor {
                             while x < width && x - start < 128 {
                                 var look = 1
                                 while x + look < width && look < 4 && row[(x + look) * 4 + c] == row[x * 4 + c] { look += 1 }
-                                if look >= 4 { break }
+                                // A literal packet holds at most 128 bytes (a count above 128 means "run").
+                                if look >= 4 || x - start + look > 128 { break }
                                 x += look
                             }
                             d.append(UInt8(x - start))

@@ -22,7 +22,7 @@ final class ExposureControl {
 
     /// Freeze the current auto exposure, ISO and white balance.
     @discardableResult
-    func lockCurrent(maxDuration: Double = 1.0 / 30.0) -> Locked? {
+    func lockCurrent(maxDuration: Double = 1.0 / 30.0, wbGains: [Double]? = nil) -> Locked? {
         guard let d = device else { return nil }
         do {
             try d.lockForConfiguration()
@@ -33,6 +33,10 @@ final class ExposureControl {
                 d.setExposureModeCustom(duration: CMTime(seconds: dur, preferredTimescale: 1_000_000), iso: iso, completionHandler: nil)
             }
             var gains = d.deviceWhiteBalanceGains
+            // Match a probe's white balance when given, so colours are measured the same way it measured them.
+            if let g = wbGains, g.count == 3, g.allSatisfy({ $0 >= 1 }) {
+                gains = AVCaptureDevice.WhiteBalanceGains(redGain: Float(g[0]), greenGain: Float(g[1]), blueGain: Float(g[2]))
+            }
             let maxG = d.maxWhiteBalanceGain
             gains.redGain = min(max(gains.redGain, 1), maxG)
             gains.greenGain = min(max(gains.greenGain, 1), maxG)

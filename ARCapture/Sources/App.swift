@@ -68,22 +68,27 @@ func deliveryBox(in s: CGSize) -> CGSize {
 
 /// Bottom-bar tabs. UI only: scan/light/record map to an AR `Mode`; Files has none, so the AR session keeps its last mode.
 enum AppTab: CaseIterable, Hashable {
-    case scan, light, record, files
+    case scan, light, record, character, files
+    /// Fixed AR mode; the Character tab's mode follows its current step (CharacterFlow.mode).
     var mode: Mode? {
         switch self {
         case .scan: return .scan
         case .light: return .light
         case .record: return .record
-        case .files: return nil
+        case .character, .files: return nil
         }
     }
-    var title: String { mode?.title ?? "Files" }
-    var icon: String { mode?.icon ?? "folder" }
+    var title: String { self == .character ? "Character" : (mode?.title ?? "Files") }
+    var icon: String { self == .character ? "figure.stand" : (mode?.icon ?? "folder") }
 }
 
 struct RootView: View {
     @ObservedObject var ar = ARManager.shared
+    @ObservedObject var flow = CharacterFlow.shared
     @State private var tab: AppTab = .scan
+
+    /// Record's 9:16 viewfinder: the Record tab, and the Character tab once it reaches placement.
+    private var recordView: Bool { tab == .record || (tab == .character && flow.step >= .align) }
     @State private var pinchBase: CGFloat? = nil
 
     private var busy: Bool { ar.live.scanning || ar.live.probeActive || ar.live.recording }
@@ -93,7 +98,7 @@ struct RootView: View {
             Color.black.ignoresSafeArea()
             GeometryReader { g in
                 // Record shows the 9:16 delivery frame at the take's zoom; Scan and Light stay full screen.
-                let rec = tab == .record
+                let rec = recordView
                 let box = rec ? deliveryBox(in: g.size) : g.size
                 ARViewContainer(arView: ar.arView, zoom: rec ? ar.zoom : 1, imageAspect: rec ? ar.live.portraitAspect : nil)
                     .frame(width: box.width, height: box.height)
@@ -109,13 +114,18 @@ struct RootView: View {
                                 )
                         }
                     }
+                    .overlay {
+                        if rec && ar.showLabels {
+                            WorldLabelsOverlay()
+                        }
+                    }
                     .position(x: g.size.width / 2, y: g.size.height / 2)
                     .onAppear { ar.setViewport(g.size) }
                     .onChange(of: g.size) { _, s in ar.setViewport(s) }
             }
             .ignoresSafeArea()
 
-            if tab == .record && !ar.live.recording && !ar.characterPlacementActive {
+            if recordView && !ar.live.recording && !ar.characterPlacementActive {
                 // Pinch anywhere on the viewfinder; the controls above stay tappable.
                 Color.clear
                     .contentShape(Rectangle())
@@ -130,7 +140,7 @@ struct RootView: View {
                     )
             }
 
-            if tab == .light { LightOverlay(live: ar.live).ignoresSafeArea() }
+            if tab == .light || (tab == .character && flow.step == .probe) { LightOverlay(live: ar.live).ignoresSafeArea() }
             if tab == .files { Color.black.ignoresSafeArea() }
 
             VStack(spacing: 12) {
@@ -152,6 +162,7 @@ struct RootView: View {
                             case .scan: ScanPanel()
                             case .light: LightPanel()
                             case .record: RecordPanel()
+                            case .character: CharacterPanel()
                             case .files: EmptyView()
                             }
                         }
@@ -165,9 +176,17 @@ struct RootView: View {
             .padding(.bottom, 6)
             .animation(.easeOut(duration: 0.2), value: ar.toast)
         }
-        .onAppear { ar.start() }
+        .onAppear {
+            ar.start()
+            if CharacterFlow.autoDemo {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                    tab = .character
+                    flow.runAutoDemo()
+                }
+            }
+        }
         .onChange(of: tab) { _, t in
-            if let m = t.mode { ar.setMode(m) }
+            if t == .character { ar.setMode(flow.mode) } else if let m = t.mode { ar.setMode(m) }
         }
     }
 }
@@ -405,6 +424,7 @@ struct PillButton: ButtonStyle {
 
 struct RecordPanel: View {
     @ObservedObject var ar = ARManager.shared
+    @State private var showTune = false
     var body: some View {
         let l = ar.live
         VStack(spacing: 7) {
@@ -450,11 +470,22 @@ struct RecordPanel: View {
             }
             if !l.recording { ZoomPresets() }
             if !l.recording {
-                Button { ar.applyLatestProbeLighting() } label: {
-                    Label(ar.probeHDRProcessing ? "Preparing…" : (ar.probeLightingActive ? "Refresh probe lighting" : "Use latest probe HDR"), systemImage: "light.beacon.max")
+                HStack(spacing: 8) {
+                    Button { ar.applyLatestProbeLighting() } label: {
+                        Label(ar.probeHDRProcessing ? "Preparing…" : (ar.probeLightingActive ? "Relight" : "Light from probes"), systemImage: "light.beacon.max")
+                    }
+                    .buttonStyle(PillButton(fill: ar.probeLightingActive ? Color.yellow.opacity(0.28) : Color.white.opacity(0.16)))
+                    .disabled(ar.probeHDRProcessing)
+                    Button { ar.showLabels.toggle() } label: {
+                        Label("Labels", systemImage: "tag")
+                    }
+                    .buttonStyle(PillButton(fill: ar.showLabels ? Color.yellow.opacity(0.28) : Color.white.opacity(0.16)))
+                    if ar.probeLightingActive || ar.characterPlaced {
+                        Button { showTune.toggle() } label: { Image(systemName: "slider.horizontal.3") }
+                            .buttonStyle(PillButton(fill: showTune ? Color.yellow.opacity(0.28) : Color.white.opacity(0.16)))
+                    }
                 }
-                .buttonStyle(PillButton(fill: ar.probeLightingActive ? Color.yellow.opacity(0.28) : Color.white.opacity(0.16)))
-                .disabled(ar.probeHDRProcessing)
+                if (ar.probeLightingActive || ar.characterPlaced) && showTune { LightingControls() }
                 HStack(spacing: 8) {
                     Button { ar.beginCharacterPlacement() } label: {
                         Label(
@@ -529,5 +560,103 @@ struct ZoomPresets: View {
         }
         .padding(4)
         .background(.ultraThinMaterial, in: Capsule())
+    }
+}
+
+/// Character and lighting controls. Brightness follows the camera's exposure automatically; the sliders are
+/// for matching by eye against a real object next to the character.
+struct LightingControls: View {
+    @ObservedObject var ar = ARManager.shared
+    var body: some View {
+        VStack(spacing: 4) {
+            Picker("Character", selection: $ar.characterKind) {
+                Text("Tunto").tag(CharacterKind.tunto)
+                Text("Balls").tag(CharacterKind.balls)
+                Text("Bear").tag(CharacterKind.bear)
+                if ar.characterFile != nil { Text("USDZ").tag(CharacterKind.file) }
+            }
+            .pickerStyle(.segmented)
+            if let s = ar.lightingSummary {
+                Text(s)
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .multilineTextAlignment(.center)
+                    .opacity(0.85)
+            }
+            TrimRow(title: "Overall", value: $ar.lightTrimEV)
+            TrimRow(title: "Shadow", value: $ar.shadowStrength, range: 0...3, step: 0.1, format: "%.1f\u{00D7}")
+            TrimRow(title: "Contact", value: $ar.contactStrength, range: 0...2, step: 0.1, format: "%.1f\u{00D7}")
+            TrimRow(title: "Reflect", value: $ar.reflectionStrength, range: 0...3, step: 0.1, format: "%.1f\u{00D7}")
+            TrimRow(title: "Floor rough", value: $ar.floorRoughness, range: 0.05...1, step: 0.05, format: "%.2f")
+            TrimRow(title: "Grain", value: $ar.grain, range: 0...0.12, step: 0.005, format: "%.3f")
+            TrimRow(title: "Colour", value: $ar.vividness, range: 0.8...1.5, step: 0.02, format: "%.2f\u{00D7}")
+            TrimRow(title: "Size", value: $ar.characterScale, range: 0.25...4, step: 0.05, format: "%.2f\u{00D7}")
+            Toggle(isOn: $ar.hideBehindRealObjects) {
+                Text("Real objects hide it").font(.system(size: 12, weight: .semibold, design: .rounded))
+            }
+            .tint(.yellow)
+            HStack(spacing: 8) {
+                Picker("View", selection: $ar.debugView) {
+                    Text("Final").tag(0)
+                    Text("Clay").tag(1)
+                    Text("Shadow").tag(2)
+                    Text("Depth").tag(3)
+                }
+                .pickerStyle(.segmented)
+                Button {
+                    ar.lightTrimEV = 0; ar.shadowStrength = 1; ar.contactStrength = 1; ar.reflectionStrength = 1; ar.grain = 0.03; ar.characterScale = 1
+                } label: {
+                    Text("Reset").font(.system(size: 12, weight: .semibold, design: .rounded))
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+            }
+            if !ar.lightingDebug.isEmpty {
+                Text(ar.lightingDebug)
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .multilineTextAlignment(.center)
+                    .opacity(0.6)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+private struct TrimRow: View {
+    let title: String
+    @Binding var value: Double
+    var range: ClosedRange<Double> = -3...3
+    var step: Double = 0.25
+    var format: String = "%+.2f EV"
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title).font(.system(size: 12, weight: .semibold, design: .rounded)).frame(width: 52, alignment: .leading)
+            Slider(value: $value, in: range, step: step)
+            Text(String(format: format, value))
+                .font(.system(size: 11, weight: .medium, design: .monospaced)).frame(width: 64, alignment: .trailing)
+        }
+    }
+}
+
+/// Room labels (scan / live mesh classes and found lights) pinned to their 3D positions.
+struct WorldLabelsOverlay: View {
+    @ObservedObject var ar = ARManager.shared
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 20)) { _ in
+            ZStack {
+                ForEach(ar.worldLabels) { l in
+                    if let p = ar.screenPoint(l.position) {
+                        Text(l.text)
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(.black.opacity(0.55), in: Capsule())
+                            .position(p)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .allowsHitTesting(false)
     }
 }
