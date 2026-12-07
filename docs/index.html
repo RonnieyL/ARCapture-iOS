@@ -30,9 +30,15 @@
       padding-bottom: 0.2rem;
     }
     h3 {
-      margin-top: 1.15rem;
+      margin-top: 1.25rem;
       margin-bottom: 0.35rem;
-      font-size: 1.05rem;
+      font-size: 1.08rem;
+    }
+    h4 {
+      margin-top: 0.9rem;
+      margin-bottom: 0.25rem;
+      font-size: 0.98rem;
+      color: #222;
     }
     p {
       margin: 0.45rem 0 0.8rem 0;
@@ -134,134 +140,136 @@
       lighting system that makes virtual 3D characters look physically grounded in real indoor
       spaces. Standard mobile AR frameworks rely on low-dynamic-range ambient probes and simple
       blob shadows, which often leave virtual objects looking too dark, off-color, or pasted onto
-      the scene. To solve this, we developed two connected systems: an iPhone LiDAR capture and
-      live AR app for scanning rooms, shooting bracketed high-dynamic-range (HDR) light probes,
-      and previewing relit characters in real time; and an offline reconstruction and rendering
-      pipeline for evaluating lighting accuracy against path-traced ground truth and real-world
-      datasets. On held-out synthetic indoor scenes, our pipeline reduces shadow error by
-      1.62&times; (0.169 to 0.104 FLIP) and creature perceptual error by more than half (0.309 to
-      0.142 LPIPS) while running interactively at 33 ms per frame on a laptop GPU. On real-world
-      benchmarks, our HDR probes accurately recover scene lighting (28.7 dB grey-ball PSNR), and
-      our iPhone app brings live HDR probe lighting and physical ground interaction directly onto
-      the device.
+      the scene. Our project progressed in two main phases. Through the milestone, we built a
+      controlled synthetic test bed and an offline reconstruction and rendering pipeline that
+      recovers room geometry, 3D emitters, sunlight, and camera characteristics, reducing shadow
+      error by 1.62&times; (0.169 to 0.104 FLIP) and creature perceptual error by more than half
+      (0.309 to 0.142 LPIPS) while reaching 33 ms/frame in real-time GPU path tracing. After the
+      milestone, we evaluated our light reconstruction on real-world datasets (achieving 28.7 dB
+      grey-ball PSNR), diagnosed why real-room shadows remained flat, and ported guided LiDAR
+      scanning, locked global-tone-curve HDR light probes, on-device panorama stitching,
+      RealityKit image-based lighting, and physical ground interaction directly onto an iPhone.
     </p>
   </section>
 
   <section id="technical-approach">
     <h2>Technical Approach</h2>
 
-    <h3>1. System Overview</h3>
+    <h3>Phase 1: Up to the Milestone (Offline Prototype &amp; Synthetic Test Bed)</h3>
     <p>
-      Our project is organized around two complementary components:
+      To build and rigorously test our lighting pipeline before moving onto a phone, we first
+      constructed a seeded synthetic benchmark in Blender alongside an offline reconstruction and
+      rendering pipeline.
     </p>
+
+    <h4>1.1 Synthetic Test Bed &amp; Room Reconstruction</h4>
+    <p>
+      We procedurally generated eight repeatable indoor rooms spanning four lighting and material
+      scenarios (daylight with a sun patch, warm mixed tungsten, single bare-bulb hardlight, and
+      glossy tile) split into development and held-out test scenes, along with a custom rigged
+      plush character and simulated phone camera noise, LiDAR depth, and tracking jitter. Using
+      multi-view depth fusion, posed LiDAR frames are aligned into a room mesh with 0.5&ndash;0.7 cm
+      median accuracy (600,000-triangle meshes in our milestone evaluation).
+    </p>
+
+    <h4>1.2 3D Light Lifting, Differential Rendering &amp; Camera Matching</h4>
+    <p>
+      Captured HDR views are projected onto the reconstructed mesh so the entire room acts as a
+      bounce-light enclosure. Regions much brighter than the room median across multiple views
+      are lifted into explicit 3D area or bulb lights, while direct sunlight direction and strength
+      are solved from sunlit floor patches (with a measured shadow mask so window frames cast crisp
+      shadows onto the character). We also estimate floor albedo and roughness from radiance or
+      phone-torch pairs.
+    </p>
+    <p>
+      To composite the character onto video while preserving real background detail, we use
+      <strong>linear-light differential rendering</strong>: each frame is path-traced twice&mdash;once
+      with the virtual character and once with the empty reconstructed room&mdash;and only the
+      lighting and shadow difference is applied to the camera plate. We then match the physical
+      camera's tone curve, white balance, sensor noise, motion blur, and rolling shutter. To run
+      at interactive speeds, we also implemented a resident GPU path tracer (Mitsuba 3 / OptiX)
+      that keeps the room on the GPU and updates only the camera and character pose each frame.
+    </p>
+
+    <h3>Phase 2: Post-Milestone (Real-World Diagnostics &amp; Live iPhone AR App)</h3>
+    <p>
+      After validating the offline pipeline on synthetic scenes, we tested how well it generalized
+      to real indoor captures and translated the core capture and HDR relighting workflow into a
+      standalone iOS LiDAR app.
+    </p>
+
+    <h4>2.1 Real-World Evaluation &amp; Shadow Diagnostics</h4>
+    <p>
+      We tested our lighting reconstruction on real multi-illumination grey-ball captures, HDR
+      room scans, and real iPhone LiDAR videos. When blind A/B comparisons revealed that real-room
+      composites still had weaker contact shadows than real objects, we ran targeted follow-up
+      experiments&mdash;inverse-rendered clipped sunlight recovery, diffusion-based compositing and
+      HDR estimation baselines, and an automated lighting-artist study fitting explicit 3D key
+      lights. These tests pinpointed two real-world bottlenecks: dark floor materials next to
+      lighter rugs skew shadow contrast metrics, and real contact shadows form around thin
+      occluders (wall bases, radiators, chair legs) missing from coarse 3 cm phone LiDAR scans.
+    </p>
+
+    <h4>2.2 Guided LiDAR Scanning &amp; Cross-Session Alignment (iPhone)</h4>
+    <p>
+      On the iPhone, the user starts with a guided LiDAR room scan. Live coverage indicators track
+      floor, wall, and ceiling area until the enclosure is complete, saving the 3D mesh, semantic
+      surface labels (floor, walls, ceiling, furniture, windows, doors), posed depth keyframes,
+      and a spatial map. Subsequent light-probe and video sessions relocalize against that saved
+      map so geometry, probes, and camera poses all share one coordinate frame.
+    </p>
+
+    <h4>2.3 Multi-Direction HDR Light Probes &amp; Global Tone Curve (iPhone)</h4>
+    <p>
+      Standing where the virtual object will go, the user captures a multi-direction light probe
+      (16 directions around the horizon and ceiling in our presentation workflow, or up to 29 in a
+      full 5-ring sweep), with phone height measured automatically via a downward raycast and
+      gentle movement allowed within a 1.5 m radius for parallax. At each direction, the app locks
+      white balance and shoots exposure brackets (0, &minus;3, &minus;6, and optionally &minus;9 EV).
+      Crucially, we switch the iPhone camera to a single <strong>global tone curve</strong> whenever
+      exposure is locked; under default local tone mapping, dark &minus;6 EV frames are brightened
+      to only ~2&ndash;12&times; darker instead of 64&times;. Because iOS lacks built-in Radiance
+      HDR decoding for RealityKit textures, we wrote a lightweight on-device merger that verifies
+      empirical bracket ratios and stitches an equirectangular HDR panorama and preview right on
+      the phone (blending the two closest probes when multiple locations are captured).
+    </p>
+
+    <h4>2.4 Live RealityKit Preview, 4K Capture &amp; Ground Interaction (iPhone)</h4>
+    <p>
+      In recording mode, the captured HDR panorama directly lights placed virtual models in
+      RealityKit while the app records unstabilized 4K video, per-frame poses, LiDAR depth,
+      person segmentation masks, audio, and 1&times;&ndash;3&times; metadata-driven digital zoom
+      (keeping ARKit tracking locked on the 1&times; lens). In an interactive mode, we also added
+      an animated rigged fox exported from Blender that walks across detected floor planes,
+      classifies the ground material on-device (grass, carpet, wood, concrete, or tile) using
+      Apple Vision, and deforms procedural grass blades or a dynamic carpet mesh under its paws.
+    </p>
+
+    <h3>Key Design Decisions</h3>
     <ul>
       <li>
-        <strong>iOS Capture &amp; Live AR App:</strong> A mobile app built for LiDAR-equipped
-        iPhones with four modes: guided room scanning, multi-direction HDR light probe capture,
-        camera-tracked 4K video recording with live HDR relighting, and interactive character
-        placement with surface-aware ground deformation.
+        <strong>Seeded Synthetic Test Bed First:</strong> Building synthetic rooms with path-traced
+        ground truth and per-light render passes let us run clean ablations before tackling noisy
+        real-world phone captures.
       </li>
       <li>
-        <strong>Offline Reconstruction &amp; Rendering Pipeline:</strong> A desktop research
-        pipeline built with Blender, Cycles, and real-time GPU path tracing (Mitsuba 3 / OptiX) to
-        reconstruct 3D room geometry and emitters, match real camera characteristics, and benchmark
-        our method against ground truth and real-world datasets.
+        <strong>Global Tone Mapping &amp; Empirical Ratio Checks:</strong> Locking a global tone
+        curve and checking pixel ratios across overlapping brackets avoided the radiometric
+        distortion of iOS's default local tone mapping.
+      </li>
+      <li>
+        <strong>On-Device HDR Stitching for Live AR:</strong> Processing smaller probe frames
+        on-device made real-time RealityKit probe relighting practical without waiting for an
+        offline desktop pass.
       </li>
     </ul>
 
-    <h3>2. Room Scanning &amp; Coordinate Alignment</h3>
-    <p>
-      In our iOS capture app, the user first performs a guided LiDAR scan of the room. Live
-      coverage indicators track scanned floor, wall, and ceiling area so the user captures a
-      complete enclosure. The app saves the reconstructed 3D mesh, semantic surface labels (floor,
-      walls, ceiling, furniture, windows, doors), posed keyframes with LiDAR depth, and a saved
-      spatial map. Later light-probe and video sessions relocalize against that saved map so all
-      geometry, lighting, and camera trajectories share one consistent 3D coordinate system
-      (converted cleanly into Blender's coordinate frame during offline processing). In our offline
-      pipeline, multi-view depth fusion aligns posed LiDAR frames into a high-resolution room mesh
-      with 0.5&ndash;0.7 cm median accuracy.
-    </p>
-
-    <h3>3. Capturing True Lighting with HDR Light Probes</h3>
-    <p>
-      To capture real room illumination without clipping bright lamps or windows, the user stands
-      where the virtual character will go and captures a multi-direction light probe. The app
-      automatically measures phone height above the floor via a downward raycast and guides the
-      user through spherical aiming targets (16 directions in our presentation workflow, or up to
-      29 in a full 5-ring sweep) while allowing gentle movement within a 1.5 m radius so parallax
-      helps locate nearby lamps in 3D.
-    </p>
-    <p>
-      At each direction, the camera locks white balance and base exposure, then captures an
-      exposure bracket (0, &minus;3, &minus;6, and optionally &minus;9 EV). Crucially, we switch
-      the iPhone camera to a single <strong>global tone curve</strong> whenever exposure is locked.
-      Under the phone's default local tone mapping, the camera brightens dark exposures so a
-      &minus;6 EV shot appears only ~2&ndash;12&times; darker rather than 64&times;; locking a
-      global curve preserves true physical brightness ratios. Both our on-device stitcher and
-      offline merger linearize these brackets, verify pixel brightness ratios across overlapping
-      exposures, and blend them into a 360&deg; equirectangular HDR environment map. On the
-      iPhone, this panorama immediately drives RealityKit image-based lighting (blending the two
-      closest probes when multiple locations are captured).
-    </p>
-
-    <h3>4. 3D Light Lifting, Differential Rendering &amp; Camera Matching</h3>
-    <p>
-      In our offline pipeline, captured HDR images are projected back onto the reconstructed room
-      mesh so the entire room acts as a radiometrically accurate bounce-light enclosure. Regions far
-      brighter than the room median across multiple views are lifted into explicit 3D area or bulb
-      lights, while direct sunlight direction and strength are solved from sunlit floor patches
-      (including a measured shadow mask so window frames cast crisp shadows onto the character).
-    </p>
-    <p>
-      To composite the character onto real or simulated video without losing the background's true
-      detail, we use <strong>linear-light differential rendering</strong>: each frame is path-traced
-      twice&mdash;once with the virtual character and once with the empty reconstructed room&mdash;and
-      only the lighting and shadow difference is applied to the camera plate. We then match the
-      physical camera's tone curve, white balance, sensor noise, motion blur, and rolling shutter
-      so the virtual character sits naturally in the footage. To achieve interactive speeds, we
-      also implemented a resident GPU path tracer using Mitsuba 3 and OptiX that keeps the static
-      room loaded on the GPU and updates only the camera and character pose each frame.
-    </p>
-
-    <h3>5. Live AR Recording &amp; Character-Environment Interaction</h3>
-    <p>
-      In recording mode, the app captures unstabilized 4K video alongside per-frame camera poses,
-      LiDAR depth, person segmentation masks, and audio, while supporting digital zoom (1&times;&ndash;3&times;)
-      applied consistently via metadata so ARKit tracking stays locked on the main 1&times; lens.
-      In an interactive mode on iPhone, we also integrated an animated rigged fox character exported
-      from Blender that walks across detected floor planes, classifies the underlying ground
-      material (such as grass, carpet, wood, concrete, or tile) on-device using Apple Vision, and
-      deforms procedural grass blades or a dynamic carpet mesh beneath its paws as it steps.
-    </p>
-
-    <h3>6. Key Design Decisions &amp; Real-World Investigation</h3>
-    <ul>
-      <li>
-        <strong>Global Tone Mapping &amp; Empirical Ratio Checks:</strong> Instead of trusting
-        nominal exposure settings on mobile ISP images, we enabled global tone mapping during
-        locked captures and verified inter-bracket scaling empirically from overlapping pixels.
-      </li>
-      <li>
-        <strong>On-Device HDR Generation:</strong> Because iOS lacks built-in support for decoding
-        Radiance HDR files directly into RealityKit textures, we built a lightweight on-device
-        HDR merger and tone-mapped preview generator so captured probes work immediately in live AR.
-      </li>
-      <li>
-        <strong>Controlled Synthetic Test Bed &amp; Real-World Diagnostics:</strong> Alongside real
-        captures, we built a seeded synthetic test bed in Blender spanning four challenging indoor
-        scenarios (daylight, warm tungsten, bare-bulb hardlight, and glossy tile) and ran extensive
-        real-world experiments (real grey-ball validation, blind A/B tests, clipped sunlight
-        recovery, generative relighting baselines, and an AI lighting-artist study) to isolate
-        remaining real-world failure modes.
-      </li>
-    </ul>
-
-    <h3>7. Problems Encountered</h3>
+    <h3>Problems Encountered</h3>
     <div class="placeholder">
       <strong>[Placeholder]</strong>
     </div>
 
-    <h3>8. Lessons Learned</h3>
+    <h3>Lessons Learned</h3>
     <div class="placeholder">
       <strong>[Placeholder]</strong>
     </div>
@@ -270,54 +278,13 @@
   <section id="results">
     <h2>Results</h2>
 
-    <h3>Live iPhone AR Demos (On-Device HDR Probe Lighting)</h3>
+    <h3>Milestone Results: Synthetic Benchmark, Ablations &amp; Real-Time GPU</h3>
     <p>
-      Screen recordings from our iPhone capture app show virtual models placed into real indoor
-      scenes and lit by captured HDR environment panoramas as the camera moves around the room.
+      Before moving to real-world captures and iPhone deployment, we evaluated our full offline
+      reconstruction and differential rendering pipeline on four held-out synthetic rooms against
+      path-traced ground truth.
     </p>
-    <div class="media-grid">
-      <figure>
-        <video class="phone-frame" controls loop muted playsinline src="media/composite_fox.mov">
-          <a href="media/composite_fox.mov">Download composite_fox.mov</a>
-        </video>
-        <figcaption>
-          <strong>Live iPhone Kitchen Demo (Fox):</strong> Screen recording
-          (<a href="media/composite_fox.mov"><code>composite_fox.mov</code></a>, 14 s) of the virtual
-          fox placed on a sunlit kitchen table and shaded by the captured room panorama.
-        </figcaption>
-      </figure>
-      <figure>
-        <video class="phone-frame" controls loop muted playsinline src="media/composite_bear.mov">
-          <a href="media/composite_bear.mov">Download composite_bear.mov</a>
-        </video>
-        <figcaption>
-          <strong>Live iPhone Reflection Demo (Bear Placeholder):</strong> Screen recording
-          (<a href="media/composite_bear.mov"><code>composite_bear.mov</code></a>, 5 s) of a
-          glossy placeholder character reflecting the room from the captured HDR probe.
-        </figcaption>
-      </figure>
-    </div>
 
-    <div class="media-grid-4">
-      <figure>
-        <img src="media/slides_image10.png" alt="Guided LiDAR room scan interface">
-        <figcaption><strong>Step 1 (Scan):</strong> Guided LiDAR scan and spatial map alignment.</figcaption>
-      </figure>
-      <figure>
-        <img src="media/slides_image9.png" alt="Guided HDR light probe capture interface">
-        <figcaption><strong>Step 2 (Light):</strong> Multi-direction bracketed probe capture.</figcaption>
-      </figure>
-      <figure>
-        <img src="media/slides_image8.png" alt="On-device stitched equirectangular panorama">
-        <figcaption><strong>Probe Panorama:</strong> Stitched 360&deg; environment map of the kitchen.</figcaption>
-      </figure>
-      <figure>
-        <img src="media/slides_image7.png" alt="Placed virtual fox lit by RealityKit probe">
-        <figcaption><strong>Step 3 (Place &amp; Record):</strong> Live model lit by the captured panorama.</figcaption>
-      </figure>
-    </div>
-
-    <h3>Synthetic Benchmark &amp; Ablation Study</h3>
     <figure>
       <img src="media/hero_daylight.gif" alt="Ground truth next to our composite in a sunlit room">
       <figcaption>
@@ -327,6 +294,13 @@
     </figure>
 
     <div class="media-grid">
+      <figure>
+        <img src="media/reconstructed_room.png" alt="Reconstructed room mesh cutaway">
+        <figcaption>
+          <strong>Room Mesh Reconstruction:</strong> Cutaway view of the reconstructed
+          600k-triangle room mesh from pose-aligned depth frames.
+        </figcaption>
+      </figure>
       <figure>
         <img src="media/rooms_tungsten.gif" alt="Warm tungsten room comparison">
         <figcaption>
@@ -346,13 +320,6 @@
         <figcaption>
           <strong>Real-Time GPU Rendering:</strong> Ground truth vs. offline Blender (~6 s/frame)
           vs. real-time Mitsuba 3 (<strong>33 ms/frame</strong> at 640&times;480).
-        </figcaption>
-      </figure>
-      <figure>
-        <img src="media/reconstructed_room.png" alt="Reconstructed room mesh cutaway">
-        <figcaption>
-          <strong>Milestone Room Reconstruction:</strong> Cutaway view of the reconstructed
-          600k-triangle room mesh from aligned depth frames.
         </figcaption>
       </figure>
     </div>
@@ -419,7 +386,21 @@
       reflections remaining the clearest tell).
     </p>
 
-    <h3>Real-World Evaluation &amp; Diagnostic Findings</h3>
+    <figure style="max-width: 240px;">
+      <img src="media/tunto_turntable.gif" alt="Animated character turntable">
+      <figcaption>
+        <strong>Custom Character Asset:</strong> Procedurally modeled and rigged ~42 cm plush
+        character created for our synthetic and real-room benchmarks.
+      </figcaption>
+    </figure>
+
+    <h3>Post-Milestone Results (Part A): Real-World Benchmarks &amp; Shadow Diagnosis</h3>
+    <p>
+      Following the milestone, we validated our light estimation on real-world captures and
+      investigated why real-room iPhone videos still showed weaker contact shadows than synthetic
+      rooms.
+    </p>
+
     <div class="media-grid">
       <figure>
         <img src="media/grey_ball.jpg" alt="Real grey-ball lighting benchmark">
@@ -458,13 +439,54 @@
       </figure>
     </div>
 
-    <figure style="max-width: 240px;">
-      <img src="media/tunto_turntable.gif" alt="Animated character turntable">
-      <figcaption>
-        <strong>Custom Character Asset:</strong> Procedurally modeled and rigged ~42 cm plush
-        character used in our synthetic and real-room benchmarks.
-      </figcaption>
-    </figure>
+    <h3>Post-Milestone Results (Part B): Live iPhone AR Capture &amp; Probe Lighting</h3>
+    <p>
+      Finally, we brought guided LiDAR scanning, locked-exposure HDR probe capture, on-device
+      panorama stitching, and live RealityKit relighting onto the iPhone. The recordings below show
+      virtual models lit directly by the captured room panorama as the camera moves.
+    </p>
+
+    <div class="media-grid-4">
+      <figure>
+        <img src="media/slides_image10.png" alt="Guided LiDAR room scan interface">
+        <figcaption><strong>Step 1 (Scan):</strong> Guided LiDAR scan and spatial map alignment.</figcaption>
+      </figure>
+      <figure>
+        <img src="media/slides_image9.png" alt="Guided HDR light probe capture interface">
+        <figcaption><strong>Step 2 (Light):</strong> Multi-direction bracketed probe capture.</figcaption>
+      </figure>
+      <figure>
+        <img src="media/slides_image8.png" alt="On-device stitched equirectangular panorama">
+        <figcaption><strong>Probe Panorama:</strong> Stitched 360&deg; environment map of the kitchen.</figcaption>
+      </figure>
+      <figure>
+        <img src="media/slides_image7.png" alt="Placed virtual fox lit by RealityKit probe">
+        <figcaption><strong>Step 3 (Place &amp; Record):</strong> Live model lit by the captured panorama.</figcaption>
+      </figure>
+    </div>
+
+    <div class="media-grid">
+      <figure>
+        <video class="phone-frame" controls loop muted playsinline src="media/composite_fox.mov">
+          <a href="media/composite_fox.mov">Download composite_fox.mov</a>
+        </video>
+        <figcaption>
+          <strong>Live iPhone Kitchen Demo (Fox):</strong> Screen recording
+          (<a href="media/composite_fox.mov"><code>composite_fox.mov</code></a>, 14 s) of the virtual
+          fox placed on a sunlit kitchen table and shaded by the captured room panorama.
+        </figcaption>
+      </figure>
+      <figure>
+        <video class="phone-frame" controls loop muted playsinline src="media/composite_bear.mov">
+          <a href="media/composite_bear.mov">Download composite_bear.mov</a>
+        </video>
+        <figcaption>
+          <strong>Live iPhone Reflection Demo (Bear Placeholder):</strong> Screen recording
+          (<a href="media/composite_bear.mov"><code>composite_bear.mov</code></a>, 5 s) of a
+          glossy placeholder character reflecting the room from the captured HDR probe.
+        </figcaption>
+      </figure>
+    </div>
   </section>
 
   <section id="references">
