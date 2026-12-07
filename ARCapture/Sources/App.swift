@@ -81,6 +81,7 @@ enum AppTab: CaseIterable, Hashable {
     var icon: String { mode?.icon ?? "folder" }
 }
 
+@MainActor
 struct RootView: View {
     @ObservedObject var ar = ARManager.shared
     @State private var tab: AppTab = .scan
@@ -346,7 +347,7 @@ struct LightPanel: View {
                         Text("0 / −3 / −6 / −9 EV").tag([0.0, -3.0, -6.0, -9.0])
                     }
                     .pickerStyle(.segmented)
-                    Hint(text: "Stand where the CG goes and hold the phone where its body will be (a dog \u{2248} knee height, a person \u{2248} chest). Height is measured automatically. Capture as many probes as you like.")
+                    Hint(text: "Hold the phone near the character’s height. For lighting that changes across the room, capture probes at several spots and Align them to the same scan.")
                     Button("Start probe here") { ar.startProbeHere() }
                         .buttonStyle(PillButton(fill: .white, text: .black))
                 }
@@ -410,7 +411,7 @@ struct RecordPanel: View {
         VStack(spacing: 7) {
             if ar.characterPlacementActive && !l.recording {
                 HStack(spacing: 10) {
-                    Label("Tap the ground to place the bear", systemImage: "hand.tap")
+                    Label("Tap the ground to place the fox", systemImage: "hand.tap")
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                     Spacer(minLength: 4)
                     Button("Cancel") { ar.beginCharacterPlacement() }
@@ -450,8 +451,8 @@ struct RecordPanel: View {
             }
             if !l.recording { ZoomPresets() }
             if !l.recording {
-                Button { ar.applyLatestProbeLighting() } label: {
-                    Label(ar.probeHDRProcessing ? "Preparing…" : (ar.probeLightingActive ? "Refresh probe lighting" : "Use latest probe HDR"), systemImage: "light.beacon.max")
+                Button { ar.applySpatialProbeLighting() } label: {
+                    Label(ar.probeHDRProcessing ? "Preparing…" : (ar.probeLightingActive ? "Refresh spatial lighting" : "Blend nearby probes"), systemImage: "light.beacon.max")
                 }
                 .buttonStyle(PillButton(fill: ar.probeLightingActive ? Color.yellow.opacity(0.28) : Color.white.opacity(0.16)))
                 .disabled(ar.probeHDRProcessing)

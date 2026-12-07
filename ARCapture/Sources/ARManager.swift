@@ -23,6 +23,12 @@ struct Dot: Identifiable {
     let state: Int   // 0 to do, 1 done, 2 capturing now
 }
 
+private struct SpatialProbeEnvironment {
+    let center: simd_float3
+    let environment: EnvironmentResource
+    let name: String
+}
+
 /// Everything the overlays show, published from the frame queue at ~15 Hz.
 struct LiveState {
     var tracking = "Starting"
@@ -101,8 +107,10 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     private var alignedScan: String? = nil
     private var relocalizing = false
     private var characterAnchor: AnchorEntity?
+    private var characterAnimationPlayback: AnimationPlaybackController?
     private var probeLightEntity: Entity?
     private var probeLightAnchor: AnchorEntity?
+    private var spatialProbeEnvironments: [SpatialProbeEnvironment] = []
     private var replayKitRecording = false
     private var compositeOutputURL: URL?
 
@@ -140,6 +148,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
             c.planeDetection = [.horizontal]
         case .record:
             c.planeDetection = [.horizontal]
+            c.environmentTexturing = .automatic
             if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
                 c.sceneReconstruction = .mesh
             }
@@ -191,6 +200,7 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     /// Places a lightweight placeholder character at the horizontal surface under the tap.
+    @MainActor
     func placeCharacter(at point: CGPoint) {
         guard mode == .record, characterPlacementActive, !live.recording else { return }
         guard let hit = arView.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first else {
@@ -201,9 +211,19 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         clearCharacter()
         let position = hit.worldTransform.columns.3
         let anchor = AnchorEntity(world: hit.worldTransform)
-        let character = Self.makePlaceholderCharacter()
+        let character: Entity
+        do {
+            character = try Entity.load(named: "CharacterIdle")
+        } catch {
+            showToast("Couldn’t load the fox model: \(error.localizedDescription)")
+            return
+        }
+        FoxMaterialSupport.makeMetallic(character)
+        if !FoxShadowSupport.install(on: character) {
+            anchor.addChild(CharacterInteraction.makeFloorShadow())
+        }
         if #available(iOS 18.0, *), probeLightingActive, let probeLightEntity {
-            character.components.set(ImageBasedLightReceiverComponent(imageBasedLight: probeLightEntity))
+            FoxMaterialSupport.receiveImageBasedLight(on: character, from: probeLightEntity)
         }
         if let camera = arView.session.currentFrame?.camera.transform.columns.3 {
             let dx = camera.x - position.x
@@ -215,6 +235,12 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         anchor.addChild(character)
         arView.scene.addAnchor(anchor)
         characterAnchor = anchor
+        if let owner = Self.animationOwner(in: character), let clip = owner.availableAnimations.first {
+            characterAnimationPlayback = owner.playAnimation(clip.repeat(duration: .infinity))
+        }
+        if #available(iOS 18.0, *) {
+            applySpatialProbeBlend(at: simd_float3(position.x, position.y, position.z))
+        }
         characterPlaced = true
         characterPlacementActive = false
         showToast("Character placed · move it with Place Character")
@@ -225,78 +251,151 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
         showToast("Character removed")
     }
 
-    /// Loads the most recently captured probe HDRI in the active project and applies it to the character.
-    /// ProbeHDRIProcessor creates the HDRI on-device when a Light probe finishes.
-    func applyLatestProbeLighting() {
+    /// Loads all probe environments sharing the current ARKit coordinate frame.
+    func applySpatialProbeLighting() {
         guard #available(iOS 18.0, *) else {
             showToast("Probe HDR lighting needs iOS 18; ARKit lighting is active")
             return
         }
-        let probes = store.items(.light).reversed()
-        guard let probeFolder = probes.first(where: {
-            FileManager.default.fileExists(atPath: $0.appendingPathComponent("probe_preview.png").path)
-                || FileManager.default.fileExists(atPath: $0.appendingPathComponent("frames.jsonl").path)
-        }) else {
-            showToast("No Light probe frames found in this project")
+        let currentKey = frameQueue.sync {
+            alignedScan.map { "scan:\($0)" } ?? "epoch:\(epoch)"
+        }
+        var locations: [(folder: URL, center: simd_float3)] = []
+        for folder in store.items(.light) {
+            let metaURL = folder.appendingPathComponent("probe.json")
+            guard let data = try? Data(contentsOf: metaURL),
+                  let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let center = meta["probe_center"] as? [Double], center.count == 3,
+                  let world = meta["world"] as? [String: Any] else { continue }
+            let key = (world["aligned_scan"] as? String).map { "scan:\($0)" }
+                ?? (world["epoch"] as? String).map { "epoch:\($0)" }
+            guard key == currentKey else { continue }
+            let hdr = folder.appendingPathComponent("probe.hdr")
+            let preview = folder.appendingPathComponent("probe_preview.png")
+            let frames = folder.appendingPathComponent("frames.jsonl")
+            guard FileManager.default.fileExists(atPath: hdr.path)
+                    || FileManager.default.fileExists(atPath: preview.path)
+                    || FileManager.default.fileExists(atPath: frames.path) else { continue }
+            locations.append((folder, simd_float3(Float(center[0]), Float(center[1]), Float(center[2]))))
+        }
+        guard !locations.isEmpty else {
+            showToast("No probes aligned to this scan/session. Capture probes after Align.")
             return
         }
-        let preview = probeFolder.appendingPathComponent("probe_preview.png")
-        if FileManager.default.fileExists(atPath: preview.path) {
-            loadProbeLighting(from: preview)
-        } else {
-            probeHDRProcessing = true
-            showToast("Preparing probe lighting from saved frames")
-            FrameIO.ioQueue.async {
-                do {
-                    try ProbeHDRIProcessor.generate(in: probeFolder)
-                    DispatchQueue.main.async {
-                        self.probeHDRProcessing = false
-                        self.loadProbeLighting(from: preview)
+        probeHDRProcessing = true
+        showToast("Preparing \(locations.count) aligned lighting probes")
+        FrameIO.ioQueue.async {
+            do {
+                for item in locations {
+                    let hdr = item.folder.appendingPathComponent("probe.hdr")
+                    let preview = item.folder.appendingPathComponent("probe_preview.png")
+                    let frames = item.folder.appendingPathComponent("frames.jsonl")
+                    let missingOutput = !FileManager.default.fileExists(atPath: hdr.path)
+                        || !FileManager.default.fileExists(atPath: preview.path)
+                    if missingOutput && FileManager.default.fileExists(atPath: frames.path) {
+                        try ProbeHDRIProcessor.generate(in: item.folder)
                     }
-                } catch {
-                    DispatchQueue.main.async {
-                        self.probeHDRProcessing = false
-                        self.showToast("Couldn’t build probe panorama: \(error.localizedDescription)")
-                    }
+                }
+                let ready = locations.filter {
+                    FileManager.default.fileExists(atPath: $0.folder.appendingPathComponent("probe.hdr").path)
+                        || FileManager.default.fileExists(atPath: $0.folder.appendingPathComponent("probe_preview.png").path)
+                }
+                DispatchQueue.main.async {
+                    self.probeHDRProcessing = false
+                    self.loadProbeLighting(from: ready)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.probeHDRProcessing = false
+                    self.showToast("Couldn’t build probe panorama: \(error.localizedDescription)")
                 }
             }
         }
     }
 
-    private func loadProbeLighting(from url: URL) {
+    private func loadProbeLighting(from locations: [(folder: URL, center: simd_float3)]) {
         guard #available(iOS 18.0, *) else { return }
         Task { @MainActor in
-            do {
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-                    self.showToast("Couldn’t read generated probe_preview.png")
-                    return
+            var loaded: [SpatialProbeEnvironment] = []
+            for item in locations {
+                let name = item.folder.lastPathComponent
+                let hdrURL = item.folder.appendingPathComponent("probe.hdr")
+                let previewURL = item.folder.appendingPathComponent("probe_preview.png")
+                var environment: EnvironmentResource?
+
+                // Decode our RGBE Radiance file directly. ImageIO doesn't reliably decode .hdr
+                // on iOS, so ProbeHDRIProcessor builds a float, extended-linear CGImage itself.
+                if let hdrImage = ProbeHDRIProcessor.loadHDRImage(at: hdrURL) {
+                    environment = try? await EnvironmentResource(
+                        equirectangular: hdrImage,
+                        withName: "\(name)-HDR-\(UUID().uuidString)"
+                    )
                 }
-                let environment = try await EnvironmentResource(equirectangular: image, withName: UUID().uuidString)
-                let light = Entity()
-                light.components.set(ImageBasedLightComponent(source: .single(environment), intensityExponent: 0))
-                let anchor = AnchorEntity(world: .zero)
-                anchor.addChild(light)
-                if let old = self.probeLightAnchor { self.arView.scene.removeAnchor(old) }
-                self.arView.scene.addAnchor(anchor)
-                self.probeLightEntity = light
-                self.probeLightAnchor = anchor
-                if let model = self.characterAnchor?.children.first {
-                    model.components.set(ImageBasedLightReceiverComponent(imageBasedLight: light))
+
+                // Keep old captures and unsupported HDR import paths usable through the preview PNG.
+                if environment == nil,
+                   let source = CGImageSourceCreateWithURL(previewURL as CFURL, nil),
+                   let previewImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                    environment = try? await EnvironmentResource(
+                        equirectangular: previewImage,
+                        withName: "\(name)-preview-\(UUID().uuidString)"
+                    )
                 }
-                self.probeLightingActive = true
-                self.showToast("Probe lighting applied")
-            } catch {
-                self.showToast("Couldn’t load probe panorama: \(error.localizedDescription)")
+                guard let environment else { continue }
+                loaded.append(SpatialProbeEnvironment(center: item.center, environment: environment,
+                                                      name: name))
             }
+            guard !loaded.isEmpty else { self.showToast("Couldn’t read any probe preview images"); return }
+            self.spatialProbeEnvironments = loaded
+            let light = self.probeLightEntity ?? Entity()
+            if let old = self.probeLightAnchor { self.arView.scene.removeAnchor(old) }
+            let anchor = AnchorEntity(world: .zero)
+            anchor.addChild(light)
+            self.arView.scene.addAnchor(anchor)
+            self.probeLightEntity = light
+            self.probeLightAnchor = anchor
+            if let model = self.characterAnchor?.children.first {
+                FoxMaterialSupport.receiveImageBasedLight(on: model, from: light)
+            }
+            if let p = self.characterAnchor?.position(relativeTo: nil) {
+                self.applySpatialProbeBlend(at: p)
+            }
+            self.probeLightingActive = true
+            self.showToast("Loaded \(loaded.count) spatial probes")
         }
+    }
+
+    /// Blend the closest two captured environment maps, favoring the nearer probe.
+    @available(iOS 18.0, *)
+    private func applySpatialProbeBlend(at position: simd_float3) {
+        guard !spatialProbeEnvironments.isEmpty, let light = probeLightEntity else { return }
+        let nearest = spatialProbeEnvironments.sorted {
+            simd_distance($0.center, position) < simd_distance($1.center, position)
+        }
+        let source: ImageBasedLightComponent.Source
+        if nearest.count == 1 {
+            source = .single(nearest[0].environment)
+        } else {
+            let d0 = simd_distance(nearest[0].center, position)
+            let d1 = simd_distance(nearest[1].center, position)
+            let t = d0 + d1 > 0.001 ? d0 / (d0 + d1) : 0
+            source = .blend(nearest[0].environment, nearest[1].environment, t)
+        }
+        light.components.set(ImageBasedLightComponent(source: source, intensityExponent: 0))
     }
 
     private func clearCharacter() {
+        characterAnimationPlayback?.stop()
+        characterAnimationPlayback = nil
         if let characterAnchor { arView.scene.removeAnchor(characterAnchor) }
         characterAnchor = nil
         characterPlaced = false
         characterPlacementActive = false
+    }
+
+    private static func animationOwner(in entity: Entity) -> Entity? {
+        if !entity.availableAnimations.isEmpty { return entity }
+        return entity.children.lazy.compactMap { animationOwner(in: $0) }.first
     }
 
     /// Small matte teddy placeholder so the live placement path works before a production USDZ is added.
@@ -638,15 +737,17 @@ final class ARManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private static func targetDirections() -> [simd_float3] {
-        // Rings of elevation (deg) and how many shots around each: overlapping coverage for a ~60 deg lens.
-        let rings: [(Float, Int, Float)] = [(-50, 6, 0), (-15, 8, 22.5), (20, 8, 0), (55, 6, 30), (88, 1, 0)]
         var out: [simd_float3] = []
-        for (el, n, offset) in rings {
-            for i in 0..<n {
-                let az = (Float(i) * 360 / Float(n) + offset) * .pi / 180
-                let e = el * .pi / 180
-                out.append(simd_float3(cos(e) * sin(az), sin(e), -cos(e) * cos(az)))
-            }
+        // Faster first-pass sweep: 12 views around the horizon and 4 aimed upward.
+        // Lower-hemisphere coverage is reduced compared with the original 29-view pattern.
+        for i in 0..<12 {
+            let az = Float(i) * 30 * .pi / 180
+            out.append(simd_float3(sin(az), 0, -cos(az)))
+        }
+        for i in 0..<4 {
+            let az = (Float(i) * 90 + 45) * .pi / 180
+            let elevation: Float = 50 * .pi / 180
+            out.append(simd_float3(cos(elevation) * sin(az), sin(elevation), -cos(elevation) * cos(az)))
         }
         return out
     }

@@ -1,12 +1,12 @@
 # ARCapture (iOS)
 
-A barebones iPhone capture app for compositing CG into real footage. It has three tabs:
+A barebones iPhone capture app for compositing CG into real footage. It has three workflow tabs plus Files:
 
 1. **Scan.** A guided LiDAR room scan. The live mesh is drawn over the camera; chips tick off floor, walls and ceiling; one hint line says what to do next.
    - Saves a world-space mesh, posed keyframes (RGB + LiDAR depth) and an ARKit world map, so later sessions can align to the scan.
 2. **Light.** HDR light probes, as many as you want per folder.
-   - Stand where the CG goes, hold the phone where its body will be, and tap **Start probe here**. ARKit measures the height above the floor (a straight-down raycast), so there's no preset.
-   - Aim the ring at each dot (29 directions around the phone, like a panorama app). You can move around within about 1.5 m: images are placed by their own poses, and a little movement helps triangulate lamps. At each dot it holds exposure, ISO and white balance fixed and shoots the brackets automatically (0/−3/−6 EV, optionally −9), then turns the dot green.
+   - Hold the phone near the CG's height and tap **Start probe here**. ARKit measures the height above the floor (a straight-down raycast), so there's no preset. Repeat at several positions in the room for spatially varying lighting; align each probe to the same scan.
+   - Aim the ring at each dot (16 directions: 12 around the horizon and 4 upward). This is a faster first-pass sweep than the previous 29 directions, with less lower-hemisphere coverage. At each dot it holds exposure, ISO and white balance fixed and shoots the brackets automatically (0/−3/−6 EV, optionally −9), then turns the dot green.
    - Every image is saved with its pose and the exposure ARKit actually reported.
 3. **Record.** Takes as 4K HEVC (unstabilised) with, for every frame:
    - camera pose and intrinsics;
@@ -18,8 +18,10 @@ A barebones iPhone capture app for compositing CG into real footage. It has thre
      - It's digital. ARKit only tracks on the main 1× camera, so `video.mov` always keeps the full frame and `meta.json` records the zoom; the pipeline makes the same crop in post, with the camera track intact.
      - 4K held upright is 2160×3840, so up to 2× still gives full 1080×1920. Above that the chip says **Softer than 1080p**.
    - **Live character preview:** tap **Place character**, then tap a visible ground surface in the viewfinder. A temporary mannequin stays anchored in the AR scene; tap **Move character** to reposition it or **Remove** to clear it. Record mode enables ARKit light estimation and LiDAR mesh occlusion where supported.
-     - **Probe lighting:** when a Light probe finishes, the app merges its exposure brackets and camera views into `probe.hdr` plus a tone-mapped `probe_preview.png` on-device. In Record, tap **Use latest probe HDR** to apply the preview panorama using RealityKit image-based lighting (iOS 18+). If a preview is missing but probe frames are present, the app rebuilds it on demand. ARKit lighting continues to provide the live camera estimate. The Mac `tools/probe_hdri.py` script remains available for comparison or older captures.
-     - The small teddy is a placeholder until a production USDZ/Reality character is added. `video.mov` remains the full-resolution camera plate; ReplayKit also records `composite.mov` with the on-screen AR view and virtual content. The composite includes visible app controls.
+     - **Probe lighting:** when a Light probe finishes, the app merges its exposure brackets and camera views into `probe.hdr` plus a tone-mapped `probe_preview.png` on-device. In Record, tap **Blend nearby probes**; compatible probes aligned to the same scan/session are loaded from HDR using the app's RGBE decoder (with PNG fallback), and the nearest two environments are blended based on the character's placement position (iOS 18+). Missing outputs are rebuilt from saved frames when possible. ARKit lighting continues to provide the live camera estimate. The Mac `tools/probe_hdri.py` script remains available for comparison or older captures.
+     - The animated Fox is loaded from `CharacterAssets` with fully metallic, polished materials. Record enables ARKit environment texturing for live reflections and can also use the captured probe environments. On iOS 18+, RealityKit's grounding-shadow component is applied to each Fox mesh; earlier iOS versions keep the soft contact-shadow decal. This grounding effect assumes overhead light and does not follow a measured window or lamp direction. `video.mov` remains the full-resolution camera plate; ReplayKit also records `composite.mov` with the on-screen AR view and virtual content. The composite includes visible app controls.
+
+The Fox model is from the [Khronos glTF Sample Assets](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/Fox). The model is CC0; the rig/animations and glTF conversion are CC-BY 4.0.
 
 **Files** (fourth tab, or tap the folder pill top-left) keep everything for one location or video together. Folders can nest (e.g. `kitchen/day2`); open one and tap **Capture here** to send new scans, probes and takes into it. Swipe or long-press to rename, delete (folders ask first) or share/AirDrop.
 
